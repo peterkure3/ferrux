@@ -47,7 +47,7 @@ async fn check_memory_pressure(supervisor: &Arc<Supervisor>) {
     {
         Ok(memory) => memory,
         Err(error) => {
-            eprintln!("memory watchdog failed: {error}");
+            daemon_log!("memory watchdog failed: {error}");
             return;
         }
     };
@@ -57,7 +57,7 @@ async fn check_memory_pressure(supervisor: &Arc<Supervisor>) {
 
         if memory_bytes > MEMORY_LIMIT_BYTES {
             if let Err(error) = supervisor.kill_for_restart(id) {
-                eprintln!("watchdog failed to kill pane {id}: {error}");
+                daemon_log!("watchdog failed to kill pane {id}: {error}");
                 continue;
             }
             let restart_note = if restart { " (restarting)" } else { "" };

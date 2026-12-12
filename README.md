@@ -5,6 +5,9 @@ written in Rust — a rewrite of [wmux](https://github.com/peterkure3/wmux),
 inspired by `cmux`. See [Plan.md](Plan.md) for the architecture and build
 phases.
 
+See the [Codex-first agent CLI plan](docs/agent-cli-plan.md) for the proposed
+structured CLI, pane automation, compatibility, and validation work.
+
 ## Install
 
 **The one-line installer downloads the latest published GitHub release, not the
@@ -72,6 +75,13 @@ PowerShell session, so you can immediately run:
 ```powershell
 ferrux open
 ```
+
+## Agent usage
+
+Use `ferrux pane list --json --no-start` for machine-readable pane discovery and
+`ferrux doctor --json` for diagnostics. See the [agent CLI guide](docs/agents.md)
+for qualified pane references, finite capture/write, safe retries, previews,
+JSON schemas, exit codes, compatibility, and current limitations.
 
 ## Usage
 

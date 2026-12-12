@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::broadcast;
 
-use ferrux_ipc::{read_message, write_message, Request, Response};
+use ferrux_ipc::{read_message, write_message, Request, Response, PROTOCOL_VERSION};
 
 use crate::supervisor::{PaneEntry, Supervisor};
 
@@ -17,6 +17,61 @@ pub async fn handle_connection(mut stream: NamedPipeServer, supervisor: Arc<Supe
         };
 
         match request {
+            Request::PaneEvents {
+                reference,
+                since,
+                max_events,
+                timeout_ms,
+            } => {
+                let operation = crate::events::stream(
+                    &mut stream,
+                    &supervisor,
+                    &reference,
+                    since.as_deref(),
+                    max_events,
+                    timeout_ms,
+                );
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(
+                        timeout_ms.min(ferrux_ipc::MAX_EVENT_WAIT_MS) + 1000,
+                    ),
+                    operation,
+                )
+                .await;
+                return;
+            }
+            Request::Automation {
+                instance_id,
+                request,
+            } => {
+                let owner = supervisor.clone();
+                let response = tokio::task::spawn_blocking(move || {
+                    owner.automation_request(&instance_id, request)
+                })
+                .await
+                .unwrap_or_else(|e| Response::error(std::io::Error::other(e)));
+                if write_message(&mut stream, &response).await.is_err() {
+                    return;
+                }
+            }
+            Request::Hello { protocol_version } => {
+                let response = Response::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    instance_id: Some(supervisor.instance_id.clone()),
+                    capabilities: vec![
+                        "typed_errors".into(),
+                        "pane_control".into(),
+                        "pane_automation".into(),
+                        "pane_events".into(),
+                    ],
+                };
+                if write_message(&mut stream, &response).await.is_err()
+                    || protocol_version != PROTOCOL_VERSION
+                {
+                    return;
+                }
+            }
             Request::SpawnPane {
                 shell,
                 cols,
@@ -27,9 +82,7 @@ pub async fn handle_connection(mut stream: NamedPipeServer, supervisor: Arc<Supe
                 let response =
                     match blocking(move || owner.spawn_pane(&shell, cols, rows, cwd)).await {
                         Ok(id) => Response::PaneSpawned { id },
-                        Err(e) => Response::Error {
-                            message: e.to_string(),
-                        },
+                        Err(e) => Response::error(e),
                     };
                 if write_message(&mut stream, &response).await.is_err() {
                     return;
@@ -48,9 +101,7 @@ pub async fn handle_connection(mut stream: NamedPipeServer, supervisor: Arc<Supe
                 let owner = supervisor.clone();
                 let response = match blocking(move || owner.resize(id, cols, rows)).await {
                     Ok(()) => Response::Ok,
-                    Err(e) => Response::Error {
-                        message: e.to_string(),
-                    },
+                    Err(e) => Response::error(e),
                 };
                 if write_message(&mut stream, &response).await.is_err() {
                     return;
@@ -60,9 +111,7 @@ pub async fn handle_connection(mut stream: NamedPipeServer, supervisor: Arc<Supe
                 let owner = supervisor.clone();
                 let response = match blocking(move || owner.kill(id)).await {
                     Ok(()) => Response::Ok,
-                    Err(e) => Response::Error {
-                        message: e.to_string(),
-                    },
+                    Err(e) => Response::error(e),
                 };
                 if write_message(&mut stream, &response).await.is_err() {
                     return;
@@ -76,9 +125,17 @@ pub async fn handle_connection(mut stream: NamedPipeServer, supervisor: Arc<Supe
                             &mut stream,
                             &Response::Error {
                                 message: format!("pane {id} not found"),
+                                code: Some(ferrux_ipc::ErrorCode::NotFound),
                             },
                         )
                         .await;
+                        continue;
+                    }
+                };
+                let lease = match entry.attach_input() {
+                    Ok(lease) => Arc::new(lease),
+                    Err(error) => {
+                        let _ = write_message(&mut stream, &Response::error(error)).await;
                         continue;
                     }
                 };
@@ -87,7 +144,7 @@ pub async fn handle_connection(mut stream: NamedPipeServer, supervisor: Arc<Supe
                 }
                 // Attach hands the connection over to raw passthrough for
                 // its remainder, so this task's job ends here.
-                run_attach(stream, entry).await;
+                run_attach(stream, entry, lease).await;
                 return;
             }
         }
@@ -105,7 +162,11 @@ async fn blocking<T: Send + 'static>(
 /// Bridges the pipe connection and the pane's PTY: pipe input goes to the
 /// PTY writer, PTY output (via the pane's broadcast channel) goes to the
 /// pipe. Runs until either side closes.
-async fn run_attach(stream: NamedPipeServer, entry: Arc<PaneEntry>) {
+async fn run_attach(
+    stream: NamedPipeServer,
+    entry: Arc<PaneEntry>,
+    input_lease: Arc<crate::agent_control::InputLease>,
+) {
     let (mut read_half, mut write_half) = tokio::io::split(stream);
     let writer = entry.handle.writer.clone();
     // The reader publishes while holding this same lock, so bytes in the
@@ -120,8 +181,10 @@ async fn run_attach(stream: NamedPipeServer, entry: Arc<PaneEntry>) {
                 Ok(n) => {
                     let writer = writer.clone();
                     let bytes = buf[..n].to_vec();
+                    let lease = input_lease.clone();
                     // A blocked ConPTY must not block a Tokio I/O worker.
                     let result = tokio::task::spawn_blocking(move || {
+                        let _lease = lease;
                         writer.lock().unwrap().write_all(&bytes)
                     })
                     .await;
@@ -170,4 +233,54 @@ fn snapshot_and_subscribe(entry: &PaneEntry) -> (broadcast::Receiver<Arc<[u8]>>,
     let emulator = entry.emulator.lock().unwrap();
     let rx = entry.output_tx.subscribe();
     (rx, emulator.screen().state_formatted())
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use ferrux_core::ports::notification_sink::{Notification, NotificationSink};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+
+    struct Silent;
+    impl NotificationSink for Silent {
+        fn notify(&self, _: Notification) {}
+    }
+
+    #[tokio::test]
+    async fn new_daemon_accepts_legacy_requests_without_handshake() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            r"\\.\pipe\ferrux-legacy-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let task = tokio::spawn(async move {
+            server.connect().await.unwrap();
+            handle_connection(server, Arc::new(Supervisor::new(Arc::new(Silent)))).await;
+        });
+        let mut client = ClientOptions::new().open(name).unwrap();
+        write_message(&mut client, &Request::ListPanes)
+            .await
+            .unwrap();
+        assert!(
+            matches!(read_message::<_, Response>(&mut client).await.unwrap(), Response::PaneList { panes } if panes.is_empty())
+        );
+        write_message(&mut client, &Request::KillPane { id: 999 })
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_message::<_, Response>(&mut client).await.unwrap(),
+            Response::Error {
+                code: Some(ferrux_ipc::ErrorCode::NotFound),
+                ..
+            }
+        ));
+        drop(client);
+        task.await.unwrap();
+    }
 }

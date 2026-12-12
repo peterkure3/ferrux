@@ -67,7 +67,7 @@ pub async fn attach(
     write_message(&mut client, &Request::AttachPane { id: pane_id }).await?;
     match read_message(&mut client).await? {
         Response::Ok => {}
-        Response::Error { message } => return Err(io::Error::other(message)),
+        Response::Error { message, .. } => return Err(io::Error::other(message)),
         other => return Err(io::Error::other(format!("unexpected response: {other:?}"))),
     }
 

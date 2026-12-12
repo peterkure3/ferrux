@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::sync::broadcast;
@@ -52,6 +52,13 @@ fn take_uniquely_owned<T>(arc: Arc<Mutex<T>>) -> T {
 }
 
 pub struct PaneEntry {
+    pub(crate) events: crate::events::Events,
+    pub(crate) generation: RwLock<u64>,
+    pub(crate) input: Mutex<crate::agent_control::InputState>,
+    pub(crate) instance_id: String,
+    pub(crate) id: u64,
+    pub(crate) args: Vec<String>,
+    pub(crate) name: Option<String>,
     pub shell: String,
     pub cwd: Option<String>,
     pub handle: PtyHandle,
@@ -65,20 +72,22 @@ pub struct PaneEntry {
     pub agent_kind: Arc<Mutex<Option<AgentKind>>>,
     /// The OS pid of whichever process incarnation is currently running
     /// under this pane — changes across restarts.
-    current_pid: Mutex<Option<u32>>,
-    current_size: Mutex<(u16, u16)>,
+    pub(crate) current_pid: Mutex<Option<u32>>,
+    pub(crate) current_size: Mutex<(u16, u16)>,
     /// Whether the reader thread should relaunch `shell` when the
     /// process dies rather than ending the pane.
-    restart: bool,
+    pub(crate) restart: bool,
     /// Cleared by an explicit `kill`, which distinguishes "the user
     /// asked for this pane to stop" from "the process merely died and
     /// should be restarted."
-    alive: Arc<AtomicBool>,
+    pub(crate) alive: Arc<AtomicBool>,
 }
 
 pub struct Supervisor {
+    pub(crate) instance_id: String,
+    pub(crate) automation: Mutex<crate::agent_control::AutomationState>,
     backend: ConPtyBackend,
-    panes: Mutex<HashMap<u64, Arc<PaneEntry>>>,
+    pub(crate) panes: Mutex<HashMap<u64, Arc<PaneEntry>>>,
     next_id: AtomicU64,
     notifier: Arc<dyn NotificationSink + Send + Sync>,
 }
@@ -86,6 +95,8 @@ pub struct Supervisor {
 impl Supervisor {
     pub fn new(notifier: Arc<dyn NotificationSink + Send + Sync>) -> Self {
         Self {
+            instance_id: crate::agent_control::new_instance_id(),
+            automation: Mutex::new(crate::agent_control::AutomationState::default()),
             backend: ConPtyBackend::new(),
             panes: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -115,9 +126,29 @@ impl Supervisor {
         restart: bool,
         cwd: Option<String>,
     ) -> io::Result<u64> {
-        let handle = self
-            .backend
-            .spawn(shell, PtySize { cols, rows }, cwd.as_deref())?;
+        self.spawn_config(shell, &[], cols, rows, restart, cwd, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_config(
+        &self,
+        shell: &str,
+        args: &[String],
+        cols: u16,
+        rows: u16,
+        restart: bool,
+        cwd: Option<String>,
+        name: Option<String>,
+    ) -> io::Result<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let reference = format!("{}/{id}/1", self.instance_id);
+        let handle = self.backend.spawn_with_options(
+            shell,
+            args,
+            PtySize { cols, rows },
+            cwd.as_deref(),
+            &[("FERRUX_PANE_REF", &reference)],
+        )?;
         let child_pid = handle.child.lock().unwrap().process_id();
 
         let (output_tx, _rx) = broadcast::channel(OUTPUT_CHANNEL_CAPACITY);
@@ -125,9 +156,14 @@ impl Supervisor {
         let agent_kind = Arc::new(Mutex::new(None));
         let alive = Arc::new(AtomicBool::new(true));
 
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-
         let entry = Arc::new(PaneEntry {
+            generation: RwLock::new(1),
+            events: crate::events::Events::default(),
+            input: Mutex::new(crate::agent_control::InputState::default()),
+            instance_id: self.instance_id.clone(),
+            id,
+            args: args.to_vec(),
+            name,
             shell: shell.to_string(),
             cwd,
             handle,
@@ -140,7 +176,24 @@ impl Supervisor {
             alive,
         });
 
-        spawn_reader_thread(entry.clone());
+        let reader = entry
+            .handle
+            .master
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .try_clone_reader()
+            .map_err(io::Error::other);
+        let reader = match reader {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = entry.handle.child.lock().unwrap().kill();
+                return Err(error);
+            }
+        };
+        spawn_reader_thread(entry.clone(), reader);
+        spawn_exit_monitor(entry.clone());
 
         self.panes.lock().unwrap().insert(id, entry);
         Ok(id)
@@ -179,14 +232,17 @@ impl Supervisor {
     /// Permanently stops a pane: even if it was declared `restart`, it
     /// will not come back.
     pub fn kill(&self, id: u64) -> io::Result<()> {
-        let entry = self.panes.lock().unwrap().remove(&id);
-        match entry {
-            Some(entry) => {
-                entry.alive.store(false, Ordering::SeqCst);
-                entry.handle.child.lock().unwrap().kill()
-            }
-            None => Err(io::Error::new(io::ErrorKind::NotFound, "pane not found")),
-        }
+        let entry = self
+            .get(id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pane not found"))?;
+        let _generation = entry.generation.read().unwrap();
+        self.stop_entry(id, &entry)
+    }
+    pub(crate) fn stop_entry(&self, id: u64, entry: &Arc<PaneEntry>) -> io::Result<()> {
+        entry.alive.store(false, Ordering::SeqCst);
+        self.backend.kill(&entry.handle)?;
+        self.panes.lock().unwrap().remove(&id);
+        Ok(())
     }
 
     /// Kills the pane's current process without marking it dead — if
@@ -220,20 +276,50 @@ impl Supervisor {
     }
 }
 
+/// ConPTY stays open until its master is dropped, even after child exit.
+/// Poll the child independently so the reader can drain and observe EOF.
+fn spawn_exit_monitor(entry: Arc<PaneEntry>) {
+    std::thread::spawn(move || {
+        let mut observed_exit = None;
+        loop {
+            {
+                let generation = entry.generation.read().unwrap();
+                if observed_exit != Some(*generation) {
+                    let exited = match entry.handle.child.lock().unwrap().try_wait() {
+                        Ok(status) => status.is_some(),
+                        Err(error) => {
+                            daemon_log!("pane exit check failed: {error}");
+                            false
+                        }
+                    };
+                    if exited || !entry.alive.load(Ordering::SeqCst) {
+                        observed_exit = Some(*generation);
+                        *entry.current_pid.lock().unwrap() = None;
+                        let master = entry.handle.master.lock().unwrap().take();
+                        // ClosePseudoConsole may wait for output to drain. Never
+                        // hold the lifecycle/master lock while dropping it.
+                        drop(generation);
+                        drop(master);
+                        if !entry.restart || !entry.alive.load(Ordering::SeqCst) {
+                            return;
+                        }
+                    }
+                }
+            }
+            if !entry.alive.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
 /// Streams a pane's PTY output for its lifetime, including across
 /// restarts. Exits for good once the process dies without `restart`, or
 /// once `kill` has marked the pane no longer alive.
-fn spawn_reader_thread(entry: Arc<PaneEntry>) {
+fn spawn_reader_thread(entry: Arc<PaneEntry>, mut reader: Box<dyn Read + Send>) {
     std::thread::spawn(move || {
         loop {
-            let mut reader = match entry.handle.master.lock().unwrap().try_clone_reader() {
-                Ok(reader) => reader,
-                Err(e) => {
-                    eprintln!("pane reader thread exiting: {e}");
-                    break;
-                }
-            };
-
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
@@ -245,6 +331,9 @@ fn spawn_reader_thread(entry: Arc<PaneEntry>) {
                         {
                             let mut emulator = entry.emulator.lock().unwrap();
                             emulator.process(chunk);
+                            entry
+                                .events
+                                .push(ferrux_ipc::PaneEvent::OutputChanged { bytes: n });
                             if entry.output_tx.receiver_count() != 0 {
                                 let _ = entry.output_tx.send(Arc::from(chunk));
                             }
@@ -261,6 +350,17 @@ fn spawn_reader_thread(entry: Arc<PaneEntry>) {
                 }
             }
 
+            let exit_code = entry
+                .handle
+                .child
+                .lock()
+                .unwrap()
+                .try_wait()
+                .ok()
+                .flatten()
+                .map(|status| status.exit_code());
+            entry.events.finish(exit_code);
+
             if !entry.restart || !entry.alive.load(Ordering::SeqCst) {
                 break;
             }
@@ -271,13 +371,37 @@ fn spawn_reader_thread(entry: Arc<PaneEntry>) {
                 break;
             }
 
+            let mut generation = entry.generation.write().unwrap();
+            if !entry.alive.load(Ordering::SeqCst) {
+                break;
+            }
+            let reference = format!("{}/{}/{}", entry.instance_id, entry.id, *generation + 1);
             let (cols, rows) = *entry.current_size.lock().unwrap();
-            match ConPtyBackend::new().spawn(
+            match ConPtyBackend::new().spawn_with_options(
                 &entry.shell,
+                &entry.args,
                 PtySize { cols, rows },
                 entry.cwd.as_deref(),
+                &[("FERRUX_PANE_REF", &reference)],
             ) {
                 Ok(new_handle) => {
+                    let cloned = new_handle
+                        .master
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .try_clone_reader();
+                    reader = match cloned {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            let _ = new_handle.child.lock().unwrap().kill();
+                            daemon_log!("replacement pane reader failed: {error}");
+                            break;
+                        }
+                    };
+                    *generation += 1;
+                    entry.events.restart(*generation);
                     let new_pid = new_handle.child.lock().unwrap().process_id();
                     *entry.handle.child.lock().unwrap() = take_uniquely_owned(new_handle.child);
                     *entry.handle.master.lock().unwrap() = take_uniquely_owned(new_handle.master);
@@ -287,7 +411,7 @@ fn spawn_reader_thread(entry: Arc<PaneEntry>) {
                     *entry.agent_kind.lock().unwrap() = None;
                 }
                 Err(e) => {
-                    eprintln!("pane restart failed: {e}");
+                    daemon_log!("pane restart failed: {e}");
                     break;
                 }
             }
@@ -318,7 +442,7 @@ pub async fn run_agent_detection(supervisor: Arc<Supervisor>) {
         {
             Ok(detected) => detected,
             Err(error) => {
-                eprintln!("agent detection failed: {error}");
+                daemon_log!("agent detection failed: {error}");
                 continue;
             }
         };

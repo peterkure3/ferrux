@@ -1,3 +1,7 @@
+#[macro_use]
+mod log;
+mod agent_control;
+mod events;
 mod pipe_server;
 mod supervisor;
 mod watchdog;
@@ -15,18 +19,25 @@ const MANIFEST_FILE: &str = "ferrux.json";
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    let result = run().await;
+    if let Err(ref error) = result {
+        daemon_log!("daemon failed: {error}");
+    }
+    result
+}
+async fn run() -> std::io::Result<()> {
     let pipe_name = pipe_name();
     let supervisor = Arc::new(Supervisor::new(Arc::new(WindowsNotifier)));
 
-    load_manifest(&supervisor);
-    tokio::spawn(watchdog::run(supervisor.clone()));
-    tokio::spawn(supervisor::run_agent_detection(supervisor.clone()));
-
+    // Claim the instance before loading a manifest: a racing second daemon
+    // must not spawn children before discovering that this pipe is occupied.
     let mut server = ServerOptions::new()
         .first_pipe_instance(true)
         .create(&pipe_name)?;
-
-    println!("ferrux-daemon listening on {pipe_name}");
+    load_manifest(&supervisor);
+    tokio::spawn(watchdog::run(supervisor.clone()));
+    tokio::spawn(supervisor::run_agent_detection(supervisor.clone()));
+    daemon_log!("ferrux-daemon listening on {pipe_name}");
 
     loop {
         server.connect().await?;
@@ -50,7 +61,7 @@ fn load_manifest(supervisor: &Supervisor) {
     let manifest: Manifest = match serde_json::from_str(&contents) {
         Ok(manifest) => manifest,
         Err(e) => {
-            eprintln!("{MANIFEST_FILE}: {e}");
+            daemon_log!("{MANIFEST_FILE}: {e}");
             return;
         }
     };
@@ -67,8 +78,8 @@ fn load_manifest(supervisor: &Supervisor) {
             pane.restart,
             cwd.clone(),
         ) {
-            Ok(id) => println!("{MANIFEST_FILE}: spawned pane {id} ({})", pane.shell),
-            Err(e) => eprintln!("{MANIFEST_FILE}: failed to spawn {}: {e}", pane.shell),
+            Ok(id) => daemon_log!("{MANIFEST_FILE}: spawned pane {id} ({})", pane.shell),
+            Err(e) => daemon_log!("{MANIFEST_FILE}: failed to spawn {}: {e}", pane.shell),
         }
     }
 }

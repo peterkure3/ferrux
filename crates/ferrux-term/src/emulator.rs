@@ -2,6 +2,7 @@
 /// rendered `Screen` (grid of cells with colors/attributes) at any time.
 pub struct Emulator {
     parser: vt100::Parser<TerminalModes>,
+    scrollback_limit: usize,
 }
 
 struct TerminalModes {
@@ -36,6 +37,7 @@ impl vt100::Callbacks for TerminalModes {
 impl Emulator {
     pub fn new(rows: u16, cols: u16, scrollback_len: usize) -> Self {
         Self {
+            scrollback_limit: scrollback_len,
             parser: vt100::Parser::new_with_callbacks(
                 rows,
                 cols,
@@ -51,6 +53,38 @@ impl Emulator {
 
     pub fn screen(&self) -> &vt100::Screen {
         self.parser.screen()
+    }
+
+    /// Bounded retained terminal text; this does not mutate the live viewport.
+    pub fn capture(&self, tail: Option<u16>) -> (String, bool, bool) {
+        let mut screen = self.screen().clone();
+        screen.set_scrollback(usize::MAX);
+        let history = screen.scrollback();
+        let (rows, cols) = screen.size();
+        let history_limit_reached = self.scrollback_limit > 0 && history >= self.scrollback_limit;
+        screen.set_scrollback(0);
+        let Some(tail) = tail else {
+            return (screen.contents(), history > 0, history_limit_reached);
+        };
+        let mut lines = Vec::with_capacity(history + rows as usize);
+        for index in 0..history + rows as usize {
+            let (offset, row) = if index < history {
+                (history - index, 0)
+            } else {
+                (0, index - history)
+            };
+            screen.set_scrollback(offset);
+            lines.push(screen.rows(0, cols).nth(row).unwrap_or_default());
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let omitted = lines.len().saturating_sub(tail as usize);
+        (
+            lines[omitted..].join("\n"),
+            omitted > 0,
+            history_limit_reached,
+        )
     }
 
     pub fn set_size(&mut self, rows: u16, cols: u16) {
@@ -217,5 +251,24 @@ mod tests {
         assert!(emulator.wheel(true, 0, 0, false).is_none());
         emulator.process(b"\x1b[?1049l");
         assert!(emulator.wheel(true, 0, 0, false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    #[test]
+    fn retained_tail_is_in_order_and_capture_preserves_the_live_screen() {
+        let mut emulator = Emulator::new(3, 20, 10);
+        for index in 0..20 {
+            emulator.process(format!("line-{index}\r\n").as_bytes());
+        }
+        let before = emulator.screen().contents();
+        let (tail, truncated, history_limit_reached) = emulator.capture(Some(5));
+        assert_eq!(tail, "line-15\nline-16\nline-17\nline-18\nline-19");
+        assert!(truncated);
+        assert!(history_limit_reached);
+        assert_eq!(emulator.screen().contents(), before);
+        assert_eq!(emulator.screen().scrollback(), 0);
     }
 }

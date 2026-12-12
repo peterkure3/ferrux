@@ -78,7 +78,7 @@ pub async fn spawn_pane(shell: &str, cols: u16, rows: u16, cwd: Option<String>) 
     .await?;
     match read_message(&mut client).await? {
         Response::PaneSpawned { id } => Ok(id),
-        Response::Error { message } => Err(io::Error::other(message)),
+        Response::Error { message, .. } => Err(io::Error::other(message)),
         other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
     }
 }
@@ -88,7 +88,7 @@ pub async fn resize_pane(id: u64, cols: u16, rows: u16) -> io::Result<()> {
     write_message(&mut client, &Request::ResizePane { id, cols, rows }).await?;
     match read_message(&mut client).await? {
         Response::Ok => Ok(()),
-        Response::Error { message } => Err(io::Error::other(message)),
+        Response::Error { message, .. } => Err(io::Error::other(message)),
         other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
     }
 }
@@ -98,7 +98,7 @@ pub async fn list_panes() -> io::Result<Vec<PaneInfo>> {
     write_message(&mut client, &Request::ListPanes).await?;
     match read_message(&mut client).await? {
         Response::PaneList { panes } => Ok(panes),
-        Response::Error { message } => Err(io::Error::other(message)),
+        Response::Error { message, .. } => Err(io::Error::other(message)),
         other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
     }
 }
@@ -108,7 +108,7 @@ pub async fn kill_pane(id: u64) -> io::Result<()> {
     write_message(&mut client, &Request::KillPane { id }).await?;
     match read_message(&mut client).await? {
         Response::Ok => Ok(()),
-        Response::Error { message } => Err(io::Error::other(message)),
+        Response::Error { message, .. } => Err(io::Error::other(message)),
         other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
     }
 }

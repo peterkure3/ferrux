@@ -66,11 +66,10 @@ fn detect_in(
         if !visited.insert(pid) {
             continue;
         }
-        if pid != root {
-            if let Some(process) = system.processes().get(&pid) {
-                if let Some(kind) = classify(&process.name().to_string_lossy()) {
-                    return Some(kind);
-                }
+        // A pane can launch an agent executable directly, without a shell.
+        if let Some(process) = system.processes().get(&pid) {
+            if let Some(kind) = classify(&process.name().to_string_lossy()) {
+                return Some(kind);
             }
         }
         if let Some(descendants) = children.get(&pid) {

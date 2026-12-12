@@ -501,6 +501,8 @@ dependencies = [
  "ferrux-term",
  "ferrux-tui",
  "portable-pty",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -524,6 +526,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "tokio",
+ "windows-sys",
 ]
 
 [[package]]

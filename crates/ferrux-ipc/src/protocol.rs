@@ -15,7 +15,36 @@ pub fn pipe_name() -> String {
 
 /// Bumped whenever `Request`/`Response` change shape. The daemon and CLI
 /// must agree on this to talk to each other.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 5;
+
+/// Stable machine-readable failure classes, independent of display messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Failure,
+    InvalidInput,
+    NotFound,
+    PermissionDenied,
+    Conflict,
+    Timeout,
+    DaemonUnavailable,
+    ProtocolMismatch,
+}
+
+impl ErrorCode {
+    pub fn from_io(error: &std::io::Error) -> Self {
+        use std::io::ErrorKind;
+        match error.kind() {
+            ErrorKind::InvalidInput => Self::InvalidInput,
+            ErrorKind::NotFound => Self::NotFound,
+            ErrorKind::PermissionDenied => Self::PermissionDenied,
+            ErrorKind::AlreadyExists => Self::Conflict,
+            ErrorKind::TimedOut => Self::Timeout,
+            ErrorKind::InvalidData => Self::ProtocolMismatch,
+            _ => Self::Failure,
+        }
+    }
+}
 
 /// Control messages are small; terminal output uses the raw attach stream.
 /// Reject hostile/corrupt lengths before allocating a body buffer.
@@ -33,6 +62,20 @@ pub struct PaneInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
+    PaneEvents {
+        reference: String,
+        since: Option<String>,
+        max_events: u16,
+        timeout_ms: u64,
+    },
+    Automation {
+        instance_id: String,
+        request: crate::AutomationRequest,
+    },
+    /// Additive handshake: older clients can still use the legacy requests.
+    Hello {
+        protocol_version: u32,
+    },
     SpawnPane {
         shell: String,
         cols: u16,
@@ -60,10 +103,37 @@ pub enum Request {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Response {
-    PaneSpawned { id: u64 },
-    PaneList { panes: Vec<PaneInfo> },
+    Automation {
+        result: crate::AutomationResult,
+    },
+    Hello {
+        protocol_version: u32,
+        daemon_version: String,
+        #[serde(default)]
+        instance_id: Option<String>,
+        capabilities: Vec<String>,
+    },
+    PaneSpawned {
+        id: u64,
+    },
+    PaneList {
+        panes: Vec<PaneInfo>,
+    },
     Ok,
-    Error { message: String },
+    Error {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ErrorCode>,
+    },
+}
+
+impl Response {
+    pub fn error(error: std::io::Error) -> Self {
+        Self::Error {
+            code: Some(ErrorCode::from_io(&error)),
+            message: error.to_string(),
+        }
+    }
 }
 
 /// Writes a length-prefixed (u32 LE) JSON message.
@@ -151,4 +221,42 @@ mod tests {
             std::io::ErrorKind::InvalidData
         );
     }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn old_error_payload_remains_readable() {
+        let response: Response =
+            serde_json::from_str(r#"{"Error":{"message":"old failure"}}"#).unwrap();
+        assert!(matches!(response, Response::Error { code: None, .. }));
+    }
+
+    #[test]
+    fn typed_errors_are_readable_by_legacy_clients() {
+        #[derive(Deserialize)]
+        enum LegacyResponse {
+            Error { message: String },
+        }
+        let bytes = serde_json::to_vec(&Response::error(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing pane",
+        )))
+        .unwrap();
+        let LegacyResponse::Error { message } = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(message, "missing pane");
+    }
+}
+
+/// Per-user, per-endpoint bounded daemon diagnostic log. Reading this path
+/// does not create directories or start a daemon.
+pub fn daemon_log_path() -> std::path::PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    pipe_name().hash(&mut hash);
+    std::env::temp_dir()
+        .join("ferrux")
+        .join(format!("daemon-{:016x}.log", hash.finish()))
 }

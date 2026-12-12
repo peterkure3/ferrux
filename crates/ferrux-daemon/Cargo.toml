@@ -13,3 +13,5 @@ ferrux-term = { version = "0.1.0", path = "../ferrux-term" }
 serde_json.workspace = true
 sysinfo.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time"] }
+
+windows-sys = { workspace = true, features = ["Win32_System_Com"] }

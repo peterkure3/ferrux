@@ -29,8 +29,9 @@ impl TomlSessionStore {
         Ok(Self { dir })
     }
 
-    fn path_for(&self, name: &str) -> PathBuf {
-        self.dir.join(format!("{name}.toml"))
+    fn path_for(&self, name: &str) -> io::Result<PathBuf> {
+        ferrux_ipc::validate_workspace_name(name)?;
+        Ok(self.dir.join(format!("{name}.toml")))
     }
 }
 
@@ -39,11 +40,11 @@ impl SessionStore for TomlSessionStore {
 
     fn save(&self, workspace: &Workspace) -> Result<(), Self::Error> {
         let toml = toml::to_string_pretty(workspace).map_err(io::Error::other)?;
-        fs::write(self.path_for(&workspace.name), toml)
+        fs::write(self.path_for(&workspace.name)?, toml)
     }
 
     fn load(&self, name: &str) -> Result<Workspace, Self::Error> {
-        let contents = fs::read_to_string(self.path_for(name))?;
+        let contents = fs::read_to_string(self.path_for(name)?)?;
         toml::from_str(&contents).map_err(io::Error::other)
     }
 

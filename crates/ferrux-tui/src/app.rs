@@ -107,7 +107,7 @@ pub async fn view_pane(pane_id: u64) -> io::Result<()> {
     write_message(&mut client, &Request::AttachPane { id: pane_id }).await?;
     match read_message(&mut client).await? {
         Response::Ok => {}
-        Response::Error { message } => {
+        Response::Error { message, .. } => {
             eprintln!("error: {message}");
             return Ok(());
         }
