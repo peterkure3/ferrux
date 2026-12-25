@@ -85,7 +85,8 @@ JSON schemas, exit codes, compatibility, and current limitations.
 
 ## Usage
 
-- `ferrux open [name]` — open (or resume) a multi-pane workspace
+- `ferrux open [name]` — open a multi-pane workspace. Reconnects to the panes
+  that workspace left running; otherwise starts its saved layout
 - `ferrux new --shell <exe>` — spawn a standalone pane
 - `ferrux ls` — list panes on the daemon
 - `ferrux attach <id>` / `ferrux view <id>` — raw / rendered attach to a single pane

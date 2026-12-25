@@ -11,6 +11,7 @@ ferrux-ipc = { version = "0.1.0", path = "../ferrux-ipc" }
 ferrux-term = { version = "0.1.0", path = "../ferrux-term" }
 ratatui.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
+serde.workspace = true
 toml.workspace = true
 
 [target.'cfg(windows)'.dependencies]

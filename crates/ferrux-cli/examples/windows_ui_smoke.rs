@@ -6,7 +6,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::{
     fs,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -29,7 +29,7 @@ impl Drop for Daemon {
 fn wait_for(
     screen: &Mutex<Emulator>,
     label: &str,
-    check: impl Fn(&str) -> bool,
+    mut check: impl FnMut(&str) -> bool,
 ) -> io::Result<String> {
     let start = Instant::now();
     loop {
@@ -94,6 +94,51 @@ fn text_position(screen: &Mutex<Emulator>, text: &str) -> io::Result<(u16, u16)>
         }
     }
     Err(io::Error::other("test text not found in terminal grid"))
+}
+
+fn reopen(binary: &Path, sessions: &Path, output: &Path) -> io::Result<()> {
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(io::Error::other)?;
+    let mut command = CommandBuilder::new(binary.join("ferrux.exe"));
+    command.args(["open", "review"]);
+    command.cwd(std::env::current_dir()?);
+    command.env("FERRUX_SESSION_DIR", sessions);
+    command.env("TERM", "xterm-256color");
+    let mut child = pty.slave.spawn_command(command).map_err(io::Error::other)?;
+    drop(pty.slave);
+    let mut reader = pty.master.try_clone_reader().map_err(io::Error::other)?;
+    let mut writer = pty.master.take_writer().map_err(io::Error::other)?;
+    let screen = Arc::new(Mutex::new(Emulator::new(40, 120, 0)));
+    let parser = screen.clone();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 16384];
+        while let Ok(count @ 1..) = reader.read(&mut buffer) {
+            parser.lock().unwrap().process(&buffer[..count]);
+        }
+    });
+    writer.write_all(b"\x1b[1;1R")?;
+    let text = wait_for(&screen, "resumed workspace", |text| {
+        text.contains("Connected") && text.contains("SESSIONS (1)")
+    });
+    if let Ok(text) = &text {
+        fs::write(output.join("resumed.txt"), text)?;
+    }
+    writer.write_all(b"\x11")?;
+    let start = Instant::now();
+    while child.try_wait().map_err(io::Error::other)?.is_none() {
+        if start.elapsed() > Duration::from_secs(5) {
+            let _ = child.kill();
+            return Err(io::Error::other("resumed UI did not detach"));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    text.map(drop)
 }
 
 #[tokio::main]
@@ -339,6 +384,26 @@ shell = "cmd.exe"
             })?;
             fs::write(output.join(format!("{cols}x{rows}.txt")), text)?;
         }
+        // One exited shell must not take the workspace down with it.
+        writer.write_all(b"exit\r")?;
+        wait_for(&screen, "exited pane notice", |text| {
+            let _ = writer.write_all(b"z");
+            std::thread::sleep(Duration::from_millis(200));
+            text.contains("has exited")
+        })?;
+        pty.master
+            .resize(PtySize {
+                rows: 38,
+                cols: 118,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(io::Error::other)?;
+        screen.lock().unwrap().set_size(38, 118);
+        std::thread::sleep(Duration::from_millis(700));
+        wait_for(&screen, "resize with an exited pane", |text| {
+            text.contains("NORMAL") && text.contains("SESSIONS (2)")
+        })?;
         writer.write_all(b"\x11")?; // Detach, never terminate daemon-owned shells.
         let start = Instant::now();
         while child.try_wait().map_err(io::Error::other)?.is_none() {
@@ -360,6 +425,11 @@ shell = "cmd.exe"
         );
         let _ = child.kill();
     }
+    // Reopening must return to the shell left running, not start new ones.
+    let resumed = match &result {
+        Ok(()) => reopen(&binary, &sessions, &output),
+        Err(_) => Ok(()),
+    };
     // Clean up only panes on this process's unique endpoint, even on failure.
     let panes = ferrux_tui::daemon_client::list_panes().await?;
     let detached_count = panes
@@ -370,10 +440,11 @@ shell = "cmd.exe"
         ferrux_tui::daemon_client::kill_pane(pane.id).await?;
     }
     result?;
+    resumed?;
     assert_eq!(
-        detached_count, 2,
-        "detach must preserve the two shell processes"
+        detached_count, 1,
+        "detach and reopen must keep exactly the shell that was still running"
     );
-    println!("PASS: real ConPTY UI, mouse highlighting, native clipboard copy/paste and Unicode, paste targets clicked pane without Enter, chrome rejects paste, mouse/keyboard scrollback, alternate-screen wheel routing, focus, PowerShell/CMD input, help, save, split/close, four sizes, detach preserves 2 shells");
+    println!("PASS: real ConPTY UI, mouse highlighting, native clipboard copy/paste and Unicode, paste targets clicked pane without Enter, chrome rejects paste, mouse/keyboard scrollback, alternate-screen wheel routing, focus, PowerShell/CMD input, help, save, split/close, four sizes, an exited pane leaves the UI running, reopen resumes the running shell");
     Ok(())
 }

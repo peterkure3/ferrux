@@ -34,7 +34,7 @@ pub enum Action {
 /// `Ctrl+B` itself enters that mode, `Ctrl+Q` detaches, `Ctrl+O` cycles
 /// focus directly (no prefix, since it's used often enough to want it
 /// fast), and everything else with an obvious byte sequence (printable
-/// chars, arrows, enter/tab/backspace/esc, other Ctrl+letter combos) is
+/// chars, arrows, function keys, and Ctrl/Alt/Shift combinations) is
 /// forwarded to the focused pane as-is.
 pub fn translate(event: KeyEvent, awaiting_prefix: bool) -> Option<Action> {
     if event.kind == KeyEventKind::Release {
@@ -84,38 +84,123 @@ pub fn translate(event: KeyEvent, awaiting_prefix: bool) -> Option<Action> {
         return Some(Action::FocusNext);
     }
 
-    let bytes = match event.code {
-        KeyCode::Char(c) if event.modifiers.contains(KeyModifiers::CONTROL) => {
-            let lower = c.to_ascii_lowercase();
-            if lower.is_ascii_lowercase() {
-                vec![(lower as u8) - b'a' + 1]
-            } else {
-                return None;
+    encode(event).map(Action::Bytes)
+}
+
+/// xterm byte sequences for a key and its modifiers.
+fn encode(event: KeyEvent) -> Option<Vec<u8>> {
+    let control = event.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = event.modifiers.contains(KeyModifiers::ALT);
+    let shift = event.modifiers.contains(KeyModifiers::SHIFT);
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(control);
+    let letter = |last: char| match modifier {
+        1 => format!("\x1b[{last}"),
+        _ => format!("\x1b[1;{modifier}{last}"),
+    };
+    let tilde = |number: u8| match modifier {
+        1 => format!("\x1b[{number}~"),
+        _ => format!("\x1b[{number};{modifier}~"),
+    };
+    let sequence = match event.code {
+        KeyCode::Up => letter('A'),
+        KeyCode::Down => letter('B'),
+        KeyCode::Right => letter('C'),
+        KeyCode::Left => letter('D'),
+        KeyCode::Home => letter('H'),
+        KeyCode::End => letter('F'),
+        KeyCode::Insert => tilde(2),
+        KeyCode::Delete => tilde(3),
+        KeyCode::PageUp => tilde(5),
+        KeyCode::PageDown => tilde(6),
+        KeyCode::BackTab => "\x1b[Z".to_owned(),
+        KeyCode::F(number @ 1..=4) => {
+            let last = char::from(b'P' + number - 1);
+            match modifier {
+                1 => format!("\x1bO{last}"),
+                _ => format!("\x1b[1;{modifier}{last}"),
             }
         }
-        KeyCode::Char(c) => c.to_string().into_bytes(),
-        KeyCode::Enter => b"\r".to_vec(),
-        KeyCode::Backspace => vec![0x7f],
-        KeyCode::Tab => b"\t".to_vec(),
-        KeyCode::Esc => vec![0x1b],
-        KeyCode::Up => b"\x1b[A".to_vec(),
-        KeyCode::Down => b"\x1b[B".to_vec(),
-        KeyCode::Right => b"\x1b[C".to_vec(),
-        KeyCode::Left => b"\x1b[D".to_vec(),
-        KeyCode::Home => b"\x1b[H".to_vec(),
-        KeyCode::End => b"\x1b[F".to_vec(),
-        KeyCode::Delete => b"\x1b[3~".to_vec(),
-        KeyCode::PageUp => b"\x1b[5~".to_vec(),
-        KeyCode::PageDown => b"\x1b[6~".to_vec(),
-        _ => return None,
+        KeyCode::F(number @ 5..=12) => {
+            tilde([15, 17, 18, 19, 20, 21, 23, 24][usize::from(number) - 5])
+        }
+        _ => {
+            let plain = match event.code {
+                // Windows reports AltGr as Ctrl+Alt with the final character.
+                KeyCode::Char(c) if control && alt && !c.is_ascii_alphabetic() && c != ' ' => {
+                    return Some(c.to_string().into_bytes());
+                }
+                KeyCode::Char(c) if control => vec![control_byte(c)?],
+                KeyCode::Char(c) => c.to_string().into_bytes(),
+                KeyCode::Enter => vec![b'\r'],
+                KeyCode::Backspace if control => vec![0x08],
+                KeyCode::Backspace => vec![0x7f],
+                KeyCode::Tab => vec![b'\t'],
+                KeyCode::Esc => vec![0x1b],
+                _ => return None,
+            };
+            // Terminals send Alt as an ESC prefix.
+            return Some(if alt {
+                [vec![0x1b], plain].concat()
+            } else {
+                plain
+            });
+        }
     };
+    Some(sequence.into_bytes())
+}
 
-    Some(Action::Bytes(bytes))
+fn control_byte(c: char) -> Option<u8> {
+    Some(match c.to_ascii_lowercase() {
+        lower @ 'a'..='z' => lower as u8 - b'a' + 1,
+        ' ' | '@' => 0,
+        '[' => 0x1b,
+        '\\' => 0x1c,
+        ']' => 0x1d,
+        '^' => 0x1e,
+        '_' | '/' => 0x1f,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modified_and_function_keys_reach_the_child() {
+        let (none, shift, alt, control) = (
+            KeyModifiers::NONE,
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+            KeyModifiers::CONTROL,
+        );
+        for (code, modifiers, expected) in [
+            (KeyCode::BackTab, shift, "\x1b[Z"),
+            (KeyCode::F(1), none, "\x1bOP"),
+            (KeyCode::F(4), shift, "\x1b[1;2S"),
+            (KeyCode::F(5), none, "\x1b[15~"),
+            (KeyCode::F(12), control, "\x1b[24;5~"),
+            (KeyCode::Insert, none, "\x1b[2~"),
+            (KeyCode::Up, none, "\x1b[A"),
+            (KeyCode::Left, control, "\x1b[1;5D"),
+            (KeyCode::Char('b'), alt, "\x1bb"),
+            (KeyCode::Enter, alt, "\x1b\r"),
+            (KeyCode::Char(' '), control, "\0"),
+            (KeyCode::Char('C'), control | shift, "\x03"),
+            (KeyCode::Char('c'), control | alt, "\x1b\x03"),
+            // AltGr characters on European layouts.
+            (KeyCode::Char('@'), control | alt, "@"),
+            (KeyCode::Char('\\'), control | alt, "\\"),
+            (KeyCode::Char('ą'), control | alt, "ą"),
+        ] {
+            assert!(
+                matches!(translate(KeyEvent::new(code, modifiers), false),
+                    Some(Action::Bytes(bytes)) if bytes == expected.as_bytes()),
+                "{code:?} {modifiers:?}"
+            );
+        }
+    }
+
     #[test]
     fn page_keys_reach_apps_unless_local_history_is_requested() {
         assert!(
