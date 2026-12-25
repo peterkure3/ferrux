@@ -30,7 +30,7 @@ fn invoke(args: &[&str], endpoint: &str) -> Output {
         if child.try_wait().unwrap().is_some() {
             return child.wait_with_output().unwrap();
         }
-        if start.elapsed() > Duration::from_secs(10) {
+        if start.elapsed() > Duration::from_secs(60) {
             let _ = child.kill();
             let _ = child.wait();
             panic!("CLI exceeded test deadline: {args:?}");

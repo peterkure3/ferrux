@@ -44,6 +44,8 @@ jobs:
       - name: Native agent CLI smoke
         shell: powershell
         run: ./scripts/test-agent-cli.ps1
+      - name: Workspace UI smoke
+        run: cargo run --locked -p ferrux-cli --example windows_ui_smoke -- target/debug target/ui-smoke
       - name: Installer, updater and storage scripts
         shell: powershell
         run: |

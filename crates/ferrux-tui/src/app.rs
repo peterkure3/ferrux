@@ -23,7 +23,7 @@ use crate::daemon_client::{self, connect_with_retry};
 use crate::input::keymap::{self, Action};
 use crate::input::mouse;
 use crate::pane_session::{self, PaneSession};
-use crate::session_store::TomlSessionStore;
+use crate::session_store::{LiveWorkspace, TomlSessionStore};
 use crate::widgets::{pane_view, sidebar};
 
 // powershell.exe (Windows PowerShell) ships with every Windows install,
@@ -200,9 +200,8 @@ pub async fn view_pane(pane_id: u64) -> io::Result<()> {
                 match key {
                     Some(Event::Resize(cols, rows)) => {
                         selection = None;
-                        if let Err(error) = daemon_client::resize_pane(pane_id, cols.max(1), rows.max(1)).await {
-                            break Err(error);
-                        }
+                        // An exited pane cannot be resized; its stream ends on its own.
+                        let _ = daemon_client::resize_pane(pane_id, cols.max(1), rows.max(1)).await;
                         emulator.lock().unwrap().set_size(rows.max(1), cols.max(1));
                         dirty = true;
                     }
@@ -285,14 +284,15 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
     let (redraw_tx, mut redraw_rx) = mpsc::channel(1);
     let mut sessions = HashMap::new();
     let mut last_sizes = HashMap::new();
-    sync_layout(
+    state.notice = sync_layout(
         workspace.root.as_ref().unwrap(),
         main_area,
         &mut sessions,
         &mut last_sizes,
         redraw_tx.clone(),
     )
-    .await?;
+    .await;
+    remember_live(&store, &workspace).await;
     let mut focused = workspace.panes.first().map(|pane| pane.id);
     crossterm::terminal::enable_raw_mode()?;
     let _terminal_mode = TerminalMode {
@@ -306,7 +306,7 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
     let mut dirty = true;
     let mut next_frame = tokio::time::Instant::now();
     let mut pane_monitor = daemon_client::PaneMonitor::start();
-    let result: io::Result<()> = 'outer: loop {
+    let result: io::Result<()> = loop {
         tokio::select! {
             event=input_rx.recv()=>{
                 let Some(event)=event else{break Ok(());};
@@ -315,7 +315,7 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                         state.selection=None;
                         terminal_area=ratatui::layout::Rect::new(0,0,cols,rows);
                         main_area=layout::shell(terminal_area,state.sidebar_visible).panes;
-                        sync_layout(workspace.root.as_ref().unwrap(),main_area,&mut sessions,&mut last_sizes,redraw_tx.clone()).await?;
+                        if let Some(notice)=sync_layout(workspace.root.as_ref().unwrap(),main_area,&mut sessions,&mut last_sizes,redraw_tx.clone()).await {state.notice=Some(notice);}
                         dirty=true;
                     }
                     Event::Mouse(event) if state.overlay.is_none()=>{
@@ -349,7 +349,7 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                                                 state.notice=Some(if bytes.is_some(){"Pasted from clipboard"}else{"Copied to clipboard"}.into());
                                                 if let Some(bytes)=bytes {
                                                     focused=Some(pane.pane);state.sidebar_focus=false;state.prefix=false;state.follow_focus=true;
-                                                    if !bytes.is_empty() && session.write_tx.send(bytes).await.is_err(){break 'outer Err(io::Error::new(io::ErrorKind::BrokenPipe,"pane input closed"));}
+                                                    if !bytes.is_empty() && session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(pane.pane));}
                                                 }
                                             }
                                             Err(error)=>state.notice=Some(format!("Clipboard: {error}")),
@@ -369,7 +369,7 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                                     let click=crossterm::event::MouseEvent{kind:MouseEventKind::Down(MouseButton::Left),..event};
                                     if mouse::focus_clicked_pane(click,workspace.root.as_ref().unwrap(),main_area,&mut target) {
                                         if let Some(pane)=layout::panes(workspace.root.as_ref().unwrap(),main_area).into_iter().find(|pane|Some(pane.pane)==target) {
-                                            if let Some(session)=sessions.get(&pane.pane) {scroll_wheel(session,event,layout::viewport(pane.rect)).await?;dirty=true;}
+                                            if let Some(session)=sessions.get(&pane.pane) {if !scroll_wheel(session,event,layout::viewport(pane.rect)).await {state.notice=Some(pane_closed(pane.pane));}dirty=true;}
                                         }
                                     }
                                 }
@@ -389,9 +389,10 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                                     if let Some(name)=state.workspaces.get(state.workspace_selection).cloned() {
                                         match restore_workspace(&store,name,&default_shell,cwd.clone()).await {
                                             Ok(new_workspace)=>{
-                                                for (_,session) in sessions.drain() {session.detach().await?;}
+                                                for (_,session) in sessions.drain() {let _=session.detach().await;}
                                                 last_sizes.clear(); workspace=new_workspace; focused=workspace.panes.first().map(|pane|pane.id);
-                                                sync_layout(workspace.root.as_ref().unwrap(),main_area,&mut sessions,&mut last_sizes,redraw_tx.clone()).await?;
+                                                state.notice=sync_layout(workspace.root.as_ref().unwrap(),main_area,&mut sessions,&mut last_sizes,redraw_tx.clone()).await;
+                                                remember_live(&store,&workspace).await;
                                                 state.sidebar_scroll=0;state.follow_focus=true;state.overlay=None;
                                             }
                                             Err(error)=>state.notice=Some(format!("Workspace: {error}")),
@@ -417,19 +418,26 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                         state.prefix=matches!(action,Some(Action::EnterPrefix));
                         match action {
                             Some(Action::Bytes(bytes))=>{
-                                if let Some(session)=focused.and_then(|id|sessions.get(&id)) {
+                                if let Some((id,session))=focused.and_then(|id|sessions.get(&id).map(|session|(id,session))) {
                                     session.emulator.lock().unwrap().scroll(isize::MIN);
-                                    if session.write_tx.send(bytes).await.is_err(){break 'outer Err(io::Error::new(io::ErrorKind::BrokenPipe,"pane input closed"));}
+                                    if session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(id));}
                                 }
                             }
                             Some(Action::Detach)=>break Ok(()),
                             Some(Action::SplitVertical)|Some(Action::SplitHorizontal)=>{
                                 let direction=if matches!(action,Some(Action::SplitVertical)){SplitDirection::Vertical}else{SplitDirection::Horizontal};
-                                do_split(&mut workspace,direction,main_area,&mut sessions,&mut last_sizes,&mut focused,redraw_tx.clone(),cwd.clone()).await?;
+                                match do_split(&mut workspace,direction,main_area,&mut sessions,&mut last_sizes,&mut focused,redraw_tx.clone(),cwd.clone()).await {
+                                    Ok(notice)=>{state.notice=notice;remember_live(&store,&workspace).await;}
+                                    Err(error)=>state.notice=Some(format!("Split: {error}")),
+                                }
                                 state.follow_focus=true;
                             }
                             Some(Action::ClosePane)=>{
-                                if do_close(&mut workspace,main_area,&mut sessions,&mut last_sizes,&mut focused,redraw_tx.clone()).await?{break Ok(());}
+                                match do_close(&mut workspace,main_area,&mut sessions,&mut last_sizes,&mut focused,redraw_tx.clone()).await {
+                                    Ok(true)=>{let _=store.clear_live(&workspace.name);break Ok(());}
+                                    Ok(false)=>{state.notice=None;remember_live(&store,&workspace).await;}
+                                    Err(error)=>state.notice=Some(format!("Close: {error}")),
+                                }
                                 state.follow_focus=true;
                             }
                             Some(Action::FocusNext)=>{focus_next(&workspace,&mut focused);state.follow_focus=true;}
@@ -442,7 +450,7 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                             Some(Action::ToggleSidebar)=>{
                                 state.sidebar_visible= !state.sidebar_visible;
                                 main_area=layout::shell(terminal_area,state.sidebar_visible).panes;
-                                sync_layout(workspace.root.as_ref().unwrap(),main_area,&mut sessions,&mut last_sizes,redraw_tx.clone()).await?;
+                                if let Some(notice)=sync_layout(workspace.root.as_ref().unwrap(),main_area,&mut sessions,&mut last_sizes,redraw_tx.clone()).await {state.notice=Some(notice);}
                             }
                             Some(Action::SidebarFocus)=>{state.sidebar_focus= !state.sidebar_focus;state.follow_focus=true;}
                             Some(Action::Help)=>state.overlay=Some(Overlay::Help),
@@ -483,10 +491,62 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
     };
     if result.is_ok() {
         for (_, session) in sessions {
-            session.detach().await?;
+            match session.detach().await {
+                // Only undelivered input is worth reporting; panes that have
+                // already exited have a closed pipe.
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
+                _ => {}
+            }
         }
     }
     result
+}
+
+fn pane_closed(id: PaneId) -> String {
+    format!("Pane {} has exited; Ctrl B then x closes it", id.0)
+}
+
+/// Records which panes are in use so the next `open` can return to them.
+/// Failing to do so costs only that convenience.
+async fn remember_live(store: &TomlSessionStore, workspace: &Workspace) {
+    if let Ok(Some(instance_id)) = daemon_client::instance_id().await {
+        let _ = store.save_live(&LiveWorkspace {
+            instance_id,
+            workspace: workspace.clone(),
+        });
+    }
+}
+
+/// The still-running part of a previously open workspace, if there is any.
+async fn resume_live(store: &TomlSessionStore, name: &str) -> Option<Workspace> {
+    let live = store.load_live(name)?;
+    if daemon_client::instance_id().await.ok()?.as_ref() != Some(&live.instance_id) {
+        return None;
+    }
+    let running: Vec<_> = daemon_client::list_panes()
+        .await
+        .ok()?
+        .into_iter()
+        .filter(|pane| pane.running != Some(false))
+        .map(|pane| PaneId(pane.id))
+        .collect();
+    keep_panes(live.workspace, &running)
+}
+
+fn keep_panes(mut workspace: Workspace, running: &[PaneId]) -> Option<Workspace> {
+    let mut root = workspace.root.take()?;
+    for id in split_tree::leaves(&root) {
+        if !running.contains(&id) {
+            match split_tree::remove_leaf(&root, id) {
+                split_tree::RemoveOutcome::Removed(rest) => root = rest,
+                split_tree::RemoveOutcome::Empty => return None,
+                split_tree::RemoveOutcome::NotFound => {}
+            }
+        }
+    }
+    workspace.panes.retain(|pane| running.contains(&pane.id));
+    workspace.root = Some(root);
+    Some(workspace)
 }
 
 async fn restore_workspace(
@@ -495,6 +555,9 @@ async fn restore_workspace(
     default_shell: &str,
     cwd: Option<String>,
 ) -> io::Result<Workspace> {
+    if let Some(workspace) = resume_live(store, &name).await {
+        return Ok(workspace);
+    }
     let mut workspace = match store.load(&name) {
         Ok(workspace) => workspace,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Workspace::new(name),
@@ -508,7 +571,16 @@ async fn restore_workspace(
                 .shell_for(old_id)
                 .unwrap_or(default_shell)
                 .to_owned();
-            let id = PaneId(daemon_client::spawn_pane(&shell, 80, 24, cwd.clone()).await?);
+            let id = match daemon_client::spawn_pane(&shell, 80, 24, cwd.clone()).await {
+                Ok(id) => PaneId(id),
+                Err(error) => {
+                    // Do not leave a half-restored workspace running unseen.
+                    for PaneRecord { id, .. } in &records {
+                        let _ = daemon_client::kill_pane(id.0).await;
+                    }
+                    return Err(io::Error::new(error.kind(), format!("{shell}: {error}")));
+                }
+            };
             map.insert(old_id, id);
             records.push(PaneRecord { id, shell });
         }
@@ -543,33 +615,52 @@ fn remap_ids(node: &SplitNode, map: &HashMap<PaneId, PaneId>) -> SplitNode {
 
 /// Attaches any pane in the layout that isn't attached yet, and resizes
 /// (daemon-side PTY + local emulator) any pane whose rect changed since
-/// the last call.
+/// the last call. One unavailable pane must not take down the others, so
+/// problems are returned as a message to show.
 async fn sync_layout(
     root: &SplitNode,
     main_area: CoreRect,
     sessions: &mut HashMap<PaneId, PaneSession>,
     last_sizes: &mut HashMap<PaneId, (u16, u16)>,
     redraw_tx: mpsc::Sender<()>,
-) -> io::Result<()> {
+) -> Option<String> {
+    let mut notice = None;
     for pane_rect in crate::ui::layout::panes(root, main_area) {
         let Some(inner) = crate::ui::layout::pty_size(pane_rect.rect) else {
             continue;
         };
         if let Some(session) = sessions.get(&pane_rect.pane) {
             if last_sizes.get(&pane_rect.pane) != Some(&inner) {
-                daemon_client::resize_pane(pane_rect.pane.0, inner.0, inner.1).await?;
+                if let Err(error) =
+                    daemon_client::resize_pane(pane_rect.pane.0, inner.0, inner.1).await
+                {
+                    if daemon_client::is_connection_error(&error) {
+                        return Some(format!("Daemon: {error}"));
+                    }
+                }
                 session.emulator.lock().unwrap().set_size(inner.1, inner.0);
                 last_sizes.insert(pane_rect.pane, inner);
             }
         } else {
             let session =
-                pane_session::attach(pane_rect.pane.0, inner.0, inner.1, redraw_tx.clone()).await?;
-            daemon_client::resize_pane(pane_rect.pane.0, inner.0, inner.1).await?;
+                match pane_session::attach(pane_rect.pane.0, inner.0, inner.1, redraw_tx.clone())
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(error) if daemon_client::is_connection_error(&error) => {
+                        return Some(format!("Daemon: {error}"));
+                    }
+                    Err(error) => {
+                        notice = Some(format!("Pane {}: {error}", pane_rect.pane.0));
+                        continue;
+                    }
+                };
+            let _ = daemon_client::resize_pane(pane_rect.pane.0, inner.0, inner.1).await;
             sessions.insert(pane_rect.pane, session);
             last_sizes.insert(pane_rect.pane, inner);
         }
     }
-    Ok(())
+    notice
 }
 
 // Preserve the existing orchestration boundary rather than hide mutable
@@ -584,12 +675,12 @@ async fn do_split(
     focused: &mut Option<PaneId>,
     redraw_tx: mpsc::Sender<()>,
     cwd: Option<String>,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     let Some(target) = *focused else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(root) = workspace.root.clone() else {
-        return Ok(());
+        return Ok(None);
     };
     let shell = workspace
         .shell_for(target)
@@ -600,21 +691,21 @@ async fn do_split(
 
     let Some(new_root) = split_tree::split_leaf(&root, target, new_id, direction, 50) else {
         let _ = daemon_client::kill_pane(new_daemon_id).await;
-        return Ok(());
+        return Ok(None);
     };
 
     workspace.root = Some(new_root);
     workspace.panes.push(PaneRecord { id: new_id, shell });
-    sync_layout(
+    let notice = sync_layout(
         workspace.root.as_ref().unwrap(),
         main_area,
         sessions,
         last_sizes,
         redraw_tx,
     )
-    .await?;
+    .await;
     *focused = Some(new_id);
-    Ok(())
+    Ok(notice)
 }
 
 /// Returns `Ok(true)` if closing left the workspace empty (caller should
@@ -634,7 +725,11 @@ async fn do_close(
         return Ok(true);
     };
 
-    daemon_client::kill_pane(target.0).await?;
+    match daemon_client::kill_pane(target.0).await {
+        // Already gone, for example stopped by another client.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
+    }
     sessions.remove(&target);
     last_sizes.remove(&target);
     workspace.panes.retain(|record| record.id != target);
@@ -657,7 +752,7 @@ async fn do_close(
                 last_sizes,
                 redraw_tx,
             )
-            .await?;
+            .await;
             Ok(false)
         }
         split_tree::RemoveOutcome::NotFound => Ok(false),
@@ -669,13 +764,14 @@ fn scroll_page(emulator: &mut Emulator, direction: isize) {
     emulator.scroll(direction * rows);
 }
 
+/// Returns false when the child wants the event but its input is closed.
 async fn scroll_wheel(
     session: &PaneSession,
     event: crossterm::event::MouseEvent,
     viewport: ratatui::layout::Rect,
-) -> io::Result<()> {
+) -> bool {
     if !viewport.contains((event.column, event.row).into()) {
-        return Ok(());
+        return true;
     }
     let bytes = session.emulator.lock().unwrap().wheel(
         event.kind == MouseEventKind::ScrollUp,
@@ -685,14 +781,10 @@ async fn scroll_wheel(
             .modifiers
             .contains(crossterm::event::KeyModifiers::SHIFT),
     );
-    if let Some(bytes) = bytes {
-        session
-            .write_tx
-            .send(bytes)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pane input closed"))?;
+    match bytes {
+        Some(bytes) => session.write_tx.send(bytes).await.is_ok(),
+        None => true,
     }
-    Ok(())
 }
 
 fn focus_next(workspace: &Workspace, focused: &mut Option<PaneId>) {
@@ -782,4 +874,37 @@ fn draw(
         });
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resuming_keeps_running_panes_and_collapses_exited_ones() {
+        let pane = |id| PaneRecord {
+            id: PaneId(id),
+            shell: "cmd.exe".into(),
+        };
+        let split = |first, second| SplitNode::Split {
+            direction: SplitDirection::Vertical,
+            ratio_percent: 50,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        let leaf = |id| SplitNode::Leaf(PaneId(id));
+        let workspace = Workspace {
+            name: "work".into(),
+            root: Some(split(leaf(1), split(leaf(2), leaf(3)))),
+            panes: vec![pane(1), pane(2), pane(3)],
+        };
+        let kept = keep_panes(workspace.clone(), &[PaneId(1), PaneId(3), PaneId(9)]).unwrap();
+        assert_eq!(kept.root, Some(split(leaf(1), leaf(3))));
+        assert_eq!(kept.panes, vec![pane(1), pane(3)]);
+        assert_eq!(
+            keep_panes(workspace.clone(), &[PaneId(1), PaneId(2), PaneId(3)]),
+            Some(workspace.clone())
+        );
+        assert_eq!(keep_panes(workspace, &[PaneId(9)]), None);
+    }
 }
