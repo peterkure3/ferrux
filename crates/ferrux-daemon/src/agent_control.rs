@@ -219,8 +219,7 @@ impl Supervisor {
                     if pane.shell != spec.shell
                         || pane.args != spec.args
                         || pane.cwd.as_deref() != Some(&spec.cwd)
-                        || pane.cols != spec.cols
-                        || pane.rows != spec.rows
+                        || entry.requested_size != (spec.cols, spec.rows)
                         || !pane.running
                     {
                         return Err(conflict(
@@ -677,6 +676,17 @@ mod tests {
         }
         assert_eq!(changed, 1);
         assert!(references.iter().all(|r| r == &references[0]));
+        // An attached client resizing the pane must not break later reuse.
+        fixture.0.resize(fixture.0.list()[0].id, 90, 20).unwrap();
+        assert!(matches!(
+            fixture.call(A::Ensure {
+                name: "worker".into(),
+                spec: fixture.spec(),
+            }),
+            Response::Automation {
+                result: R::Created { changed: false, .. }
+            }
+        ));
         let mut spec = fixture.spec();
         spec.args.push("different".into());
         error(

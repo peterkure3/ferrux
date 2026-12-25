@@ -172,6 +172,7 @@ async fn run_attach(
     // The reader publishes while holding this same lock, so bytes in the
     // snapshot cannot also appear in the newly subscribed stream.
     let (mut rx, snapshot) = snapshot_and_subscribe(&entry);
+    let mut closed = entry.closed.subscribe();
 
     let read_task = tokio::spawn(async move {
         let mut buf = [0u8; 4096];
@@ -200,8 +201,28 @@ async fn run_attach(
         if write_half.write_all(&snapshot).await.is_err() {
             return;
         }
+        let mut closing = false;
         loop {
-            match rx.recv().await {
+            // The entry owns the sender, so the channel itself never closes.
+            // After the final process exits, drain what was published and end.
+            let received = if closing {
+                match rx.try_recv() {
+                    Ok(data) => Ok(data),
+                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                        Err(broadcast::error::RecvError::Lagged(n))
+                    }
+                    Err(_) => break,
+                }
+            } else {
+                tokio::select! {
+                    received = rx.recv() => received,
+                    _ = closed.wait_for(|closed| *closed) => {
+                        closing = true;
+                        continue;
+                    }
+                }
+            };
+            match received {
                 Ok(data) => {
                     if write_half.write_all(&data).await.is_err() {
                         break;
@@ -232,7 +253,7 @@ async fn run_attach(
 fn snapshot_and_subscribe(entry: &PaneEntry) -> (broadcast::Receiver<Arc<[u8]>>, Vec<u8>) {
     let emulator = entry.emulator.lock().unwrap();
     let rx = entry.output_tx.subscribe();
-    (rx, emulator.screen().state_formatted())
+    (rx, emulator.snapshot())
 }
 
 #[cfg(test)]
@@ -245,6 +266,54 @@ mod compatibility_tests {
     struct Silent;
     impl NotificationSink for Silent {
         fn notify(&self, _: Notification) {}
+    }
+
+    #[tokio::test]
+    async fn attach_ends_when_the_process_exits_and_the_pane_stays_inspectable() {
+        let supervisor = Arc::new(Supervisor::new(Arc::new(Silent)));
+        let id = supervisor
+            .spawn_config(
+                "cmd.exe",
+                &["/d".into(), "/c".into(), "echo last-output".into()],
+                80,
+                24,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        let name = format!(r"\\.\pipe\ferrux-attach-exit-test-{}", std::process::id());
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let owner = supervisor.clone();
+        tokio::spawn(async move {
+            server.connect().await.unwrap();
+            handle_connection(server, owner).await;
+        });
+        let mut client = ClientOptions::new().open(name).unwrap();
+        write_message(&mut client, &Request::AttachPane { id })
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_message::<_, Response>(&mut client).await.unwrap(),
+            Response::Ok
+        ));
+        let mut output = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let mut buffer = [0; 1024];
+            while let Ok(count) = client.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buffer[..count]);
+            }
+        })
+        .await
+        .expect("attach stream must end after the process exits");
+        assert!(String::from_utf8_lossy(&output).contains("last-output"));
+        assert_eq!(supervisor.list()[0].running, Some(false));
     }
 
     #[tokio::test]

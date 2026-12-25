@@ -315,12 +315,13 @@ async fn kill_preview_and_confirmation_use_the_same_exact_target() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_and_ensure_preserve_executable_arguments_and_cwd() {
-    let cwd = std::env::current_dir()
-        .unwrap()
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let cwd = plain_path(
+        &std::env::current_dir()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy(),
+    );
     let spec = LaunchSpec {
         shell: "cmd.exe".into(),
         args: vec!["/d".into(), "/q".into()],

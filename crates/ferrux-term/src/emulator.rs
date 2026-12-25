@@ -55,6 +55,21 @@ impl Emulator {
         self.parser.screen()
     }
 
+    /// Escape codes that reproduce the current screen in a fresh terminal.
+    /// vt100's own formatting omits the alternate-screen and alternate-scroll
+    /// modes, without which a reattached client cannot route the wheel.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let switch = |on| if on { 'h' } else { 'l' };
+        let mut bytes = format!(
+            "\x1b[?1049{}\x1b[?1007{}",
+            switch(self.screen().alternate_screen()),
+            switch(self.parser.callbacks().alternate_scroll),
+        )
+        .into_bytes();
+        bytes.extend(self.screen().state_formatted());
+        bytes
+    }
+
     /// Bounded retained terminal text; this does not mutate the live viewport.
     pub fn capture(&self, tail: Option<u16>) -> (String, bool, bool) {
         let mut screen = self.screen().clone();
@@ -154,6 +169,25 @@ impl Emulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_restores_alternate_screen_and_scroll_modes() {
+        let mut source = Emulator::new(5, 20, 0);
+        source.process(b"shell\x1b[?1049h\x1b[2J\x1b[Hagent");
+        let mut client = Emulator::new(5, 20, 10);
+        client.process(&source.snapshot());
+        assert!(client.screen().alternate_screen());
+        assert_eq!(client.screen().contents(), "agent");
+        assert!(client.wheel(true, 0, 0, false).is_some());
+
+        // A lagging client must also be able to leave the alternate screen.
+        source.process(b"\x1b[?1007l\x1b[?1049l");
+        client.process(&source.snapshot());
+        assert!(!client.screen().alternate_screen());
+        assert_eq!(client.screen().contents(), "shell");
+        client.process(b"\x1b[?1049h");
+        assert!(client.wheel(true, 0, 0, false).is_none());
+    }
 
     #[test]
     fn processes_plain_text_into_screen_cells() {
