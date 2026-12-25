@@ -4,9 +4,7 @@ param(
     [Parameter(Mandatory = $true)][string]$InstallDir,
     [Parameter(Mandatory = $true)][int]$ParentPid,
     [Parameter(Mandatory = $true)][string]$CurrentVersion,
-    [switch]$CheckOnly,
-    # Set when running from verified text, which has no path of its own.
-    [string]$ScriptPath = $PSCommandPath
+    [switch]$CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,7 +13,6 @@ $AssetName = 'ferrux-windows-x64.zip'
 # Not the user's temp folder: other programs running as the user could replace
 # the package there after it was checked.
 $TempRoot = Join-Path $InstallDir ('.ferrux-download-{0}' -f [Guid]::NewGuid().ToString('N'))
-$ScriptText = $MyInvocation.MyCommand.ScriptContents
 $LaunchedElevated = $false
 
 function Test-Admin {
@@ -24,27 +21,34 @@ function Test-Admin {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Get-TextHash {
-    param([string]$Text)
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))) } finally { $sha.Dispose() }
+function Test-DirectoryWritable {
+    param([string]$Path)
+    $probe = Join-Path $Path ('.ferrux-probe-' + [Guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::Create($probe, 1, [IO.FileOptions]::DeleteOnClose).Dispose()
+        return $true
+    } catch { return $false }
 }
 
 function Get-ElevatedCommand {
-    # The script file is user-writable, so it could change while the UAC prompt
-    # waits. The elevated process reads it once and runs only the expected text.
-    param([string]$Path, [string]$Text)
-    $quote = { param($value) "'" + ([string]$value).Replace("'", "''") + "'" }
-    $command = @'
-$path = {0}
-$text = [IO.File]::ReadAllText($path)
-$sha = [Security.Cryptography.SHA256]::Create()
-$hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))
-if ($hash -ne {1}) { Write-Host 'The updater script was modified. Nothing was installed.' -ForegroundColor Red; Start-Sleep 5; exit 1 }
-& ([scriptblock]::Create($text)) -InstallDir {2} -ParentPid {3} -CurrentVersion {4} -ScriptPath $path
-'@
-    $values = @((& $quote $Path), (& $quote (Get-TextHash $Text)), (& $quote $InstallDir), $ParentPid, (& $quote $CurrentVersion))
-    for ($index = 0; $index -lt $values.Count; $index++) { $command = $command.Replace("{$index}", [string]$values[$index]) }
+    # ferrux.exe keeps this file locked while the unelevated stage runs, but not
+    # once that ends. So the elevated process copies it into the install folder,
+    # which the user cannot write to, and runs the copy only if it is unchanged.
+    # Values travel as Base64: PowerShell also accepts typographic quotes as
+    # string delimiters, so quoting a path is not enough to keep it inert.
+    param([string]$Path)
+    $encode = { param($value) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$value)) }
+    $command = @(
+        '$decode = { param($value) [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($value)) }'
+        '$folder = & $decode "' + (& $encode $InstallDir) + '"'
+        '$copy = Join-Path $folder (".ferrux-updater-" + [Guid]::NewGuid().ToString("N") + ".ps1")'
+        'Copy-Item -LiteralPath (& $decode "' + (& $encode $Path) + '") -Destination $copy -ErrorAction Stop'
+        'if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne "' + (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash + '") {'
+        '    Remove-Item -LiteralPath $copy -Force'
+        '    Write-Host "The updater script was modified. Nothing was installed." -ForegroundColor Red; Start-Sleep 5; exit 1'
+        '}'
+        '& $copy -InstallDir $folder -ParentPid ' + [int]$ParentPid + ' -CurrentVersion (& $decode "' + (& $encode $CurrentVersion) + '")'
+    ) -join "`n"
     return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
 }
 
@@ -160,8 +164,10 @@ try {
     }
     if ($null -eq $release) { return }
 
-    if (-not (Test-Admin)) {
-        $arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + (Get-ElevatedCommand -Path $ScriptPath -Text $ScriptText)
+    # Never elevate for a folder the user can write to: it is unnecessary, and
+    # other programs running as the user could interfere with elevated writes.
+    if (-not (Test-Admin) -and -not (Test-DirectoryWritable $InstallDir)) {
+        $arguments = '-NoProfile -ExecutionPolicy Bypass -EncodedCommand ' + (Get-ElevatedCommand -Path $PSCommandPath)
         Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs | Out-Null
         $LaunchedElevated = $true
         Write-Host 'Requested administrator access. Follow the elevated PowerShell window.'
@@ -188,8 +194,9 @@ try {
 } finally {
     if (-not $CheckOnly -and -not $LaunchedElevated) {
         Remove-Item -LiteralPath $TempRoot -Recurse -Force -ErrorAction SilentlyContinue
-        if ($ScriptPath -and (Test-Path -LiteralPath $ScriptPath)) {
-            Remove-Item -LiteralPath $ScriptPath -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $PSCommandPath) {
+            # Fails while ferrux.exe's lock is held; the next update removes it.
+            Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
         }
         Write-Host ''
         Read-Host 'Press Enter to close this window' | Out-Null

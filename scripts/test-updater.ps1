@@ -84,23 +84,30 @@ $release = [pscustomobject]@{
         digest = 'sha256:' + (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     })
 }
-# The elevated process must run exactly the approved text with its arguments intact.
-$InstallDir = Join-Path $fixture "it's an install"
+# The elevated process must run exactly the approved script with its arguments
+# intact. Curly quotes also end PowerShell strings, so include them in the path.
+$InstallDir = Join-Path $fixture ("it's {2} " + [char]0x2019 + '; exit 9 # $HOME')
+New-Item -ItemType Directory -Path $InstallDir | Out-Null
 $ParentPid = 42
 $CurrentVersion = '0.1.2'
-$elevatedScript = Join-Path $fixture "user's script.ps1"
-$elevatedText = 'param($InstallDir, $ParentPid, $CurrentVersion, $ScriptPath)' + "`r`n" + '"$InstallDir|$ParentPid|$CurrentVersion|$ScriptPath"'
-[IO.File]::WriteAllText($elevatedScript, $elevatedText)
-$encoded = Get-ElevatedCommand -Path $elevatedScript -Text $elevatedText
+$elevatedScript = Join-Path $fixture ('user' + [char]0x2019 + 's script.ps1')
+[IO.File]::WriteAllText($elevatedScript, @'
+param($InstallDir, $ParentPid, $CurrentVersion)
+if ((Split-Path $PSCommandPath) -ne $InstallDir) { throw 'Not running from the protected folder' }
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$InstallDir|$ParentPid|$CurrentVersion"))
+Remove-Item -LiteralPath $PSCommandPath
+'@)
+$expected = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$InstallDir|42|0.1.2"))
+$encoded = Get-ElevatedCommand -Path $elevatedScript
 $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded
-if ($LASTEXITCODE -ne 0 -or $output -cne "$InstallDir|42|0.1.2|$elevatedScript") { throw "Elevated arguments were altered: $output" }
-[IO.File]::WriteAllText($elevatedScript, $elevatedText + "`r`n'tampered'")
+if ($LASTEXITCODE -ne 0 -or $output -cne $expected) { throw "Elevated arguments were altered: $output" }
+[IO.File]::AppendAllText($elevatedScript, "`n'tampered'")
 $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded
-if ($LASTEXITCODE -ne 1 -or "$output" -match '\|42\|') { throw 'A modified updater script was run' }
-# The text PowerShell reports for a running script must match what is on disk.
-$selfCheck = Join-Path $fixture 'self.ps1'
-[IO.File]::WriteAllText($selfCheck, '$MyInvocation.MyCommand.ScriptContents -ceq [IO.File]::ReadAllText($PSCommandPath)' + "`n# end`n")
-if ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $selfCheck) -ne 'True') { throw 'Script text does not round-trip' }
+if ($LASTEXITCODE -ne 1 -or $output -contains $expected) { throw 'A modified updater script was run' }
+if (@(Get-ChildItem -LiteralPath $InstallDir -Force).Count) { throw 'Elevated stage left files behind' }
+if (-not (Test-DirectoryWritable $fixture)) { throw 'A writable folder must be updated without elevation' }
+if (Test-DirectoryWritable (Join-Path $fixture 'missing')) { throw 'A missing folder is not writable' }
+if (@(Get-ChildItem -LiteralPath $fixture -Force -Filter '.ferrux-probe-*').Count) { throw 'Write probe was left behind' }
 
 foreach ($scenario in @('success', 'bad-digest', 'missing-digest', 'locked-daemon', 'rollback-blocked', 'missing-binary')) {
     $InstallDir = Join-Path $fixture $scenario
