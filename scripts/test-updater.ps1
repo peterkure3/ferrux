@@ -128,3 +128,5 @@ foreach ($scenario in @('success', 'bad-digest', 'locked-daemon', 'rollback-bloc
     }
 }
 Write-Host "Updater tests passed (8 version checks and 5 installation scenarios). Fixtures: $fixture"
+# The final expected-failure case must not leak its exit code to the caller.
+exit 0
