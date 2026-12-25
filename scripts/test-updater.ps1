@@ -84,7 +84,25 @@ $release = [pscustomobject]@{
         digest = 'sha256:' + (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     })
 }
-foreach ($scenario in @('success', 'bad-digest', 'locked-daemon', 'rollback-blocked', 'missing-binary')) {
+# The elevated process must run exactly the approved text with its arguments intact.
+$InstallDir = Join-Path $fixture "it's an install"
+$ParentPid = 42
+$CurrentVersion = '0.1.2'
+$elevatedScript = Join-Path $fixture "user's script.ps1"
+$elevatedText = 'param($InstallDir, $ParentPid, $CurrentVersion, $ScriptPath)' + "`r`n" + '"$InstallDir|$ParentPid|$CurrentVersion|$ScriptPath"'
+[IO.File]::WriteAllText($elevatedScript, $elevatedText)
+$encoded = Get-ElevatedCommand -Path $elevatedScript -Text $elevatedText
+$output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded
+if ($LASTEXITCODE -ne 0 -or $output -cne "$InstallDir|42|0.1.2|$elevatedScript") { throw "Elevated arguments were altered: $output" }
+[IO.File]::WriteAllText($elevatedScript, $elevatedText + "`r`n'tampered'")
+$output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded
+if ($LASTEXITCODE -ne 1 -or "$output" -match '\|42\|') { throw 'A modified updater script was run' }
+# The text PowerShell reports for a running script must match what is on disk.
+$selfCheck = Join-Path $fixture 'self.ps1'
+[IO.File]::WriteAllText($selfCheck, '$MyInvocation.MyCommand.ScriptContents -ceq [IO.File]::ReadAllText($PSCommandPath)' + "`n# end`n")
+if ((& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $selfCheck) -ne 'True') { throw 'Script text does not round-trip' }
+
+foreach ($scenario in @('success', 'bad-digest', 'missing-digest', 'locked-daemon', 'rollback-blocked', 'missing-binary')) {
     $InstallDir = Join-Path $fixture $scenario
     $TempRoot = Join-Path $fixture ($scenario + '-download')
     New-Item -ItemType Directory -Path $InstallDir | Out-Null
@@ -93,6 +111,7 @@ foreach ($scenario in @('success', 'bad-digest', 'locked-daemon', 'rollback-bloc
     }
     $savedDigest = $release.assets[0].digest
     if ($scenario -eq 'bad-digest') { $release.assets[0].digest = 'sha256:' + ('0' * 64) }
+    if ($scenario -eq 'missing-digest') { $release.assets[0].digest = $null }
     if ($scenario -eq 'missing-binary') {
         $archive = Join-Path $fixture 'missing.zip'
         Compress-Archive -LiteralPath (Join-Path $package 'ferrux.exe') -DestinationPath $archive
@@ -127,6 +146,6 @@ foreach ($scenario in @('success', 'bad-digest', 'locked-daemon', 'rollback-bloc
         }
     }
 }
-Write-Host "Updater tests passed (8 version checks and 5 installation scenarios). Fixtures: $fixture"
+Write-Host "Updater tests passed (8 version checks and 6 installation scenarios, elevated script verification). Fixtures: $fixture"
 # The final expected-failure case must not leak its exit code to the caller.
 exit 0
