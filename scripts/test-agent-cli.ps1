@@ -14,6 +14,10 @@ $env:FERRUX_PIPE_NAME = '\\.\pipe\ferrux-smoke-' + [guid]::NewGuid().ToString('N
 $env:FERRUX_SESSION_DIR = $taskTemporary
 $taskProcess = $null
 $taskPane = $null
+# Windows PowerShell prefixes piped stdin with a BOM on UTF-8 consoles, which
+# cmd.exe would treat as part of the first command.
+$taskPreviousEncoding = [Console]::InputEncoding
+[Console]::InputEncoding = New-Object Text.UTF8Encoding $false
 function Invoke-AgentCli {
     param([string[]]$CliArgs, [int]$ExpectedExit = 0)
     $taskRaw = & $taskCli @CliArgs --json --no-start
@@ -66,7 +70,7 @@ try {
         if ($taskCapture.data.text -match '(?m)^ferrux_phase2_\d+\s*$') { break }
         Start-Sleep -Milliseconds 50
     } while ([DateTime]::UtcNow -lt $taskCaptureBy)
-    if ($taskCapture.data.text -notmatch '(?m)^ferrux_phase2_\d+\s*$') { throw 'Executed marker not captured.' }
+    if ($taskCapture.data.text -notmatch '(?m)^ferrux_phase2_\d+\s*$') { throw "Executed marker not captured: $($taskCapture.data.text)" }
     $taskFrames = @(& $taskCli pane events $taskPane --since $taskBefore.data.event_cursor --max-events 1 --timeout 3s | ForEach-Object { ConvertFrom-Json $_ })
     if ($LASTEXITCODE -ne 0 -or $taskFrames.Count -ne 2 -or $taskFrames[0].data.event.type -ne 'output_changed' -or $taskFrames[1].data.reason -ne 'limit') {
         throw 'Expected one output event followed by a limit record.'
@@ -94,6 +98,7 @@ try {
 } finally {
     if ($null -ne $taskPane) { & $taskCli pane kill $taskPane --yes --json --no-start --timeout 2s | Out-Null }
     if ($null -ne $taskProcess -and !$taskProcess.HasExited) { $taskProcess.Kill(); $taskProcess.WaitForExit() }
+    [Console]::InputEncoding = $taskPreviousEncoding
     $env:FERRUX_PIPE_NAME = $taskPreviousPipe
     $env:FERRUX_SESSION_DIR = $taskPreviousSession
     # Only this empty test directory is removed; no recursive deletion.
