@@ -624,8 +624,10 @@ mod tests {
             other => panic!("capture failed: {other:?}"),
         }
     }
+    /// Only bounds a failing test; a loaded machine can take seconds to start a shell.
+    const PATIENCE: Duration = Duration::from_secs(30);
     fn wait_for_marker(fixture: &Fixture, reference: &str, marker: &str) {
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + PATIENCE;
         while Instant::now() < end {
             if capture(fixture, reference, MAX_CAPTURE_BYTES)
                 .0
@@ -943,7 +945,7 @@ mod tests {
             )
             .unwrap();
         let entry = fixture.0.get(id).unwrap();
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + PATIENCE;
         while *entry.generation.read().unwrap() < 2 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -957,7 +959,7 @@ mod tests {
         let held_generation = entry.generation.read().unwrap();
         let reference = format!("{}/{id}/{}", fixture.0.instance_id, *held_generation);
         // Keep the lifecycle stable while examining the replacement's output.
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + PATIENCE;
         while !entry
             .emulator
             .lock()
@@ -986,7 +988,7 @@ mod tests {
         impl Write for Blocked {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 self.entered.send(()).unwrap();
-                self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                self.release.recv_timeout(PATIENCE).unwrap();
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -1018,7 +1020,7 @@ mod tests {
         let in_flight = request.clone();
         let worker =
             std::thread::spawn(move || owner.automation_request(&owner.instance_id, in_flight));
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(PATIENCE).unwrap();
         error(fixture.call(request), ErrorCode::Conflict);
         let killed = fixture.call(A::Kill {
             reference: pane.reference,

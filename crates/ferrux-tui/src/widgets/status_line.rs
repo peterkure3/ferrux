@@ -41,8 +41,22 @@ pub fn render(
             ("Ctrl B x", "close"),
         ]
     };
+    let available = usize::from(width);
+    // A notice may be the only sign of an error, so shortcuts make room for it.
+    let metadata: String = match notice {
+        Some(notice) => notice
+            .chars()
+            .take(available.saturating_sub(line.width() + 2))
+            .collect(),
+        None => format!("{panes}P"),
+    };
+    let reserved = if notice.is_some() {
+        Span::raw(metadata.as_str()).width() + 2
+    } else {
+        0
+    };
     for (key, label) in commands {
-        if line.width() + key.len() + label.len() + 5 > usize::from(width) {
+        if line.width() + key.len() + label.len() + 5 + reserved > available {
             continue;
         }
         line.spans.extend([
@@ -56,15 +70,40 @@ pub fn render(
             Span::styled(format!(" {label}"), Style::default().fg(theme.text)),
         ]);
     }
-    let metadata = notice
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("{panes}P"));
-    if line.width() + metadata.chars().count() + 2 <= usize::from(width) {
-        line.spans.push(Span::raw(" ".repeat(
-            usize::from(width) - line.width() - metadata.chars().count() - 1,
-        )));
+    let metadata_width = Span::raw(metadata.as_str()).width();
+    if line.width() + metadata_width + 2 <= available {
+        line.spans.push(Span::raw(
+            " ".repeat(available - line.width() - metadata_width - 1),
+        ));
         line.spans
             .push(Span::styled(metadata, Style::default().fg(theme.warning)));
     }
     Paragraph::new(line).style(theme.bar())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+
+    fn text(width: u16, notice: Option<&str>) -> String {
+        let area = Rect::new(0, 0, width, 1);
+        let mut buffer = Buffer::empty(area);
+        let theme = crate::ui::theme::Theme::detect();
+        render(width, "NORMAL", 2, theme, notice).render(area, &mut buffer);
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn notices_are_always_visible_and_shortcuts_yield_to_them() {
+        let notice = "Pane 1 has exited; Ctrl B then x closes it";
+        for width in [60, 80, 114, 118, 120, 160] {
+            assert!(text(width, Some(notice)).contains(notice), "width {width}");
+        }
+        assert!(text(30, Some(notice)).contains("Pane 1 has exited"));
+        assert!(text(120, None).contains("Ctrl O"));
+        for width in 0..12 {
+            text(width, Some(notice));
+        }
+    }
 }
