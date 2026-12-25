@@ -17,6 +17,7 @@ ferrux-core = { version = "0.1.0", path = "../ferrux-core" }
 ferrux-ipc = { version = "0.1.0", path = "../ferrux-ipc" }
 ferrux-tui = { version = "0.1.0", path = "../ferrux-tui" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "macros", "io-std", "time"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 portable-pty.workspace = true

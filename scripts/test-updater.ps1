@@ -84,7 +84,32 @@ $release = [pscustomobject]@{
         digest = 'sha256:' + (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     })
 }
-foreach ($scenario in @('success', 'bad-digest', 'locked-daemon', 'rollback-blocked', 'missing-binary')) {
+# The elevated process must run exactly the approved script with its arguments
+# intact. Curly quotes also end PowerShell strings, so include them in the path.
+$InstallDir = Join-Path $fixture ("it's {2} " + [char]0x2019 + '; exit 9 # $HOME')
+New-Item -ItemType Directory -Path $InstallDir | Out-Null
+$ParentPid = 42
+$CurrentVersion = '0.1.2'
+$elevatedScript = Join-Path $fixture ('user' + [char]0x2019 + 's script.ps1')
+[IO.File]::WriteAllText($elevatedScript, @'
+param($InstallDir, $ParentPid, $CurrentVersion)
+if ((Split-Path $PSCommandPath) -ne $InstallDir) { throw 'Not running from the protected folder' }
+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$InstallDir|$ParentPid|$CurrentVersion"))
+Remove-Item -LiteralPath $PSCommandPath
+'@)
+$expected = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$InstallDir|42|0.1.2"))
+$encoded = Get-ElevatedCommand -Path $elevatedScript
+$output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded
+if ($LASTEXITCODE -ne 0 -or $output -cne $expected) { throw "Elevated arguments were altered: $output" }
+[IO.File]::AppendAllText($elevatedScript, "`n'tampered'")
+$output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded
+if ($LASTEXITCODE -ne 1 -or $output -contains $expected) { throw 'A modified updater script was run' }
+if (@(Get-ChildItem -LiteralPath $InstallDir -Force).Count) { throw 'Elevated stage left files behind' }
+if (-not (Test-DirectoryWritable $fixture)) { throw 'A writable folder must be updated without elevation' }
+if (Test-DirectoryWritable (Join-Path $fixture 'missing')) { throw 'A missing folder is not writable' }
+if (@(Get-ChildItem -LiteralPath $fixture -Force -Filter '.ferrux-probe-*').Count) { throw 'Write probe was left behind' }
+
+foreach ($scenario in @('success', 'bad-digest', 'missing-digest', 'locked-daemon', 'rollback-blocked', 'missing-binary')) {
     $InstallDir = Join-Path $fixture $scenario
     $TempRoot = Join-Path $fixture ($scenario + '-download')
     New-Item -ItemType Directory -Path $InstallDir | Out-Null
@@ -93,6 +118,7 @@ foreach ($scenario in @('success', 'bad-digest', 'locked-daemon', 'rollback-bloc
     }
     $savedDigest = $release.assets[0].digest
     if ($scenario -eq 'bad-digest') { $release.assets[0].digest = 'sha256:' + ('0' * 64) }
+    if ($scenario -eq 'missing-digest') { $release.assets[0].digest = $null }
     if ($scenario -eq 'missing-binary') {
         $archive = Join-Path $fixture 'missing.zip'
         Compress-Archive -LiteralPath (Join-Path $package 'ferrux.exe') -DestinationPath $archive
@@ -127,6 +153,6 @@ foreach ($scenario in @('success', 'bad-digest', 'locked-daemon', 'rollback-bloc
         }
     }
 }
-Write-Host "Updater tests passed (8 version checks and 5 installation scenarios). Fixtures: $fixture"
+Write-Host "Updater tests passed (8 version checks and 6 installation scenarios, elevated script verification). Fixtures: $fixture"
 # The final expected-failure case must not leak its exit code to the caller.
 exit 0

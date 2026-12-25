@@ -114,28 +114,64 @@ function Invoke-DownloadWithProgress {
     }
 }
 
+function Assert-AssetDigest {
+    param($Asset, [string]$Path)
+    if ($Asset.digest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
+        throw "GitHub did not provide a SHA-256 digest for $AssetName."
+    }
+    $expected = $Matches[1]
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $expected) {
+        throw "The downloaded $AssetName does not match its published SHA-256 digest."
+    }
+}
+
+function Add-FerruxPath {
+    # Edit the stored value directly. Reading it through [Environment] expands
+    # entries such as %SystemRoot% and would write them back permanently expanded.
+    param([Parameter(Mandatory = $true)][Microsoft.Win32.RegistryKey]$Key)
+    $stored = [string]$Key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $present = @($stored -split ';' | Where-Object {
+        [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $InstallDir.TrimEnd('\')
+    })
+    if ($present.Count) { return $false }
+    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    if (@($Key.GetValueNames()) -contains 'Path') { $kind = $Key.GetValueKind('Path') }
+    $updated = (@($stored.TrimEnd(';'), $InstallDir) | Where-Object { $_ }) -join ';'
+    $Key.SetValue('Path', $updated, $kind)
+    return $true
+}
+
 function Install-Ferrux {
     $asset = Get-ReleaseAsset
-    $tempZip = Join-Path $env:TEMP "ferrux-install-$(Get-Random).zip"
+    # Administrators-only location: a package in the user's temp folder could be
+    # replaced between verification and extraction.
+    $download = Join-Path $InstallDir ('.ferrux-download-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $download | Out-Null
 
     try {
-        Invoke-DownloadWithProgress -Uri $asset.browser_download_url -OutFile $tempZip
+        $zip = Join-Path $download $AssetName
+        Invoke-DownloadWithProgress -Uri $asset.browser_download_url -OutFile $zip
+        Assert-AssetDigest -Asset $asset -Path $zip
 
         Write-Host "Installing to $InstallDir..."
-        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-        Expand-Archive -Path $tempZip -DestinationPath $InstallDir -Force
+        Expand-Archive -LiteralPath $zip -DestinationPath $InstallDir -Force
     } finally {
-        Remove-Item -Path $tempZip -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $download -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     Assert-FerruxBinaries
 
-    $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-    if (($machinePath -split ";") -notcontains $InstallDir) {
-        Write-Host "Adding $InstallDir to the system PATH..."
-        [Environment]::SetEnvironmentVariable("Path", "$machinePath;$InstallDir", "Machine")
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    try {
+        if (Add-FerruxPath -Key $key) {
+            Write-Host "Added $InstallDir to the system PATH."
+            # Removing an unset variable makes Windows announce the change to
+            # running programs, which a direct registry edit does not.
+            [Environment]::SetEnvironmentVariable('FERRUX_PATH_REFRESH', $null, 'Machine')
+        }
+    } finally {
+        $key.Dispose()
     }
-
 }
 
 function Assert-FerruxBinaries {

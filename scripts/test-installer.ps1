@@ -22,11 +22,46 @@ $script:decline = $false
 $script:waited = $false
 $script:installed = $false
 
+# Exercise the real PATH edit against a throwaway per-user key, never the machine one.
+$testKeyPath = 'Software\FerruxInstallerTest-' + [Guid]::NewGuid().ToString('N')
+$testKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($testKeyPath)
+try {
+    $testKey.SetValue('Path', '%SystemRoot%\system32;C:\Tools;', [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    if (-not (Add-FerruxPath -Key $testKey)) { throw 'PATH entry was not added' }
+    if (Add-FerruxPath -Key $testKey) { throw 'PATH entry was added twice' }
+    $storedPath = $testKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($storedPath -cne "%SystemRoot%\system32;C:\Tools;$InstallDir") { throw "PATH was rewritten: $storedPath" }
+    if ($testKey.GetValueKind('Path') -ne 'ExpandString') { throw 'PATH value kind changed' }
+} finally {
+    $testKey.Dispose()
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($testKeyPath)
+}
+
+$AssetName = 'ferrux-windows-x64.zip'
+$packageFile = Join-Path $fixture 'package.bin'
+[IO.File]::WriteAllText($packageFile, 'package')
+$goodDigest = 'sha256:' + (Get-FileHash -LiteralPath $packageFile -Algorithm SHA256).Hash.ToLowerInvariant()
+Assert-AssetDigest -Asset ([pscustomobject]@{ digest = $goodDigest }) -Path $packageFile
+foreach ($badDigest in @($null, 'sha256:', ('sha256:' + '0' * 64))) {
+    $rejected = $false
+    try { Assert-AssetDigest -Asset ([pscustomobject]@{ digest = $badDigest }) -Path $packageFile } catch { $rejected = $true }
+    if (-not $rejected) { throw "Accepted digest '$badDigest'" }
+}
+
 function Test-Admin { return $script:elevated }
 function Install-Ferrux {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     foreach ($name in @('ferrux.exe', 'ferrux-daemon.exe')) {
-        Copy-Item -LiteralPath (Join-Path $BinaryDirectory $name) -Destination (Join-Path $InstallDir $name) -Force
+        # Antivirus can briefly hold an executable that has just been run.
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                Copy-Item -LiteralPath (Join-Path $BinaryDirectory $name) -Destination (Join-Path $InstallDir $name) -Force
+                break
+            } catch [IO.IOException] {
+                if ($attempt -ge 50) { throw }
+                Start-Sleep -Milliseconds 200
+            }
+        }
     }
     $script:installed = $true
 }
@@ -85,7 +120,7 @@ try {
     try { Enable-FerruxCommand } catch { $rejected = $true }
     if (-not $rejected) { throw 'An installation missing ferrux.exe was accepted' }
     if ($env:Path -ne $originalPath) { throw 'Incomplete installation modified session PATH' }
-    Write-Host "Installer tests passed: stale PATH, elevation wait, direct admin install, repeat install, failed/cancelled UAC, and missing CLI. Fixtures: $fixture"
+    Write-Host "Installer tests passed: stale PATH, elevation wait, direct admin install, repeat install, failed/cancelled UAC, missing CLI, PATH preservation, and digests. Fixtures: $fixture"
 } finally {
     $env:Path = $originalPath
 }
