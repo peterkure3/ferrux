@@ -58,6 +58,20 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<()> {
     let command = cli.command.normalize();
+    if cli.json {
+        daemon::suppress_notes();
+    }
+    if matches!(
+        command,
+        Commands::Open(_)
+            | Commands::New(_)
+            | Commands::Pane {
+                command: args::Pane::Create { .. } | args::Pane::Ensure { .. }
+            }
+    ) {
+        // The default shell comes from here, so do not guess past a typo.
+        ferrux_config::Config::load()?;
+    }
     if let Commands::Pane {
         command:
             args::Pane::Events {
@@ -208,9 +222,40 @@ async fn control(command: Commands, as_json: bool, no_start: bool) -> Result<()>
                 as_json,
             )
         }
+        Commands::Trust => trust(as_json),
+        Commands::Daemon {
+            command: args::Daemon::Stop { yes },
+        } => {
+            daemon::stop(yes).await?;
+            output::success(json!({"stopped": true}), "daemon stopped", as_json)
+        }
         Commands::Daemon { .. } | Commands::Doctor => diagnostics::run(as_json).await,
         _ => unreachable!("commands normalized before control dispatch"),
     }
+}
+
+fn trust(as_json: bool) -> Result<()> {
+    use ferrux_config::MANIFEST_FILE;
+    let folder = std::env::current_dir()?;
+    let contents = std::fs::read_to_string(folder.join(MANIFEST_FILE)).map_err(|e| {
+        AppError::new(
+            ErrorCode::from_io(&e),
+            format!("{}: {e}", folder.join(MANIFEST_FILE).display()),
+        )
+    })?;
+    let manifest: ferrux_core::domain::manifest::Manifest = serde_json::from_str(&contents)
+        .map_err(|e| AppError::new(ErrorCode::InvalidInput, format!("{MANIFEST_FILE}: {e}")))?;
+    ferrux_config::trust(&folder, &contents)?;
+    let shells: Vec<_> = manifest.panes.iter().map(|p| p.shell.as_str()).collect();
+    output::success(
+        json!({"folder": folder, "shells": shells}),
+        &format!(
+            "trusted {}\nthe daemon will launch when it next starts here: {}\nediting the file requires approving it again",
+            folder.join(MANIFEST_FILE).display(),
+            shells.join(", ")
+        ),
+        as_json,
+    )
 }
 
 async fn attach_passthrough(client: NamedPipeClient) -> io::Result<()> {

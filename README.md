@@ -92,6 +92,21 @@ JSON schemas, exit codes, compatibility, and current limitations.
 - `ferrux attach <id>` / `ferrux view <id>` — raw / rendered attach to a single pane
 - `ferrux kill-pane <id>` — kill a pane
 - `ferrux workspaces` — list saved workspaces
+- `ferrux daemon stop` — stop the background daemon; add `--yes` to also stop
+  panes that are still running
+- `ferrux trust` — approve the current folder's `ferrux.json`
+
+### Settings
+
+Copy [config/default.toml](config/default.toml) to
+`%USERPROFILE%\.ferrux\config.toml` to choose the default shell, history length
+and an optional per-pane memory limit. The memory limit is off by default.
+
+### Project panes
+
+A `ferrux.json` file can list panes for the daemon to launch when it starts in
+that folder. Because it runs programs, it is ignored until you review it and run
+`ferrux trust` there. Any later change to the file needs approval again.
 
 Run `ferrux update` to compare your installed version with the latest GitHub
 release and install it if newer. If you are already up to date (or running a
@@ -100,8 +115,8 @@ access. Use `ferrux update --check` to check without installing, and
 `ferrux --version` to see the installed version.
 
 When an update is available, the installer opens a separate PowerShell window
-and requests administrator access. Close Ferrux's UI and daemon before
-installing; active sessions are left alone and block binary replacement.
+and requests administrator access. Close Ferrux's UI and run
+`ferrux daemon stop` before installing; active sessions are left alone and block binary replacement.
 Updates use the installer's Windows archive and require a versioned GitHub
 release containing `ferrux-windows-x64.zip`. Pushing source changes alone does
 not publish an update. `ferrux update` does not build from `main`, and an older

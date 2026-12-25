@@ -20,7 +20,9 @@ The new CLI rejects older daemons before performing operations.
 
 `pane create`, `pane ensure`, and `pane list` support daemon auto-start unless
 `--no-start` is supplied. Startup can launch `ferrux.json` panes from the current
-directory. Doctor/status and commands targeting a qualified reference never start
+directory, but only after a person has approved that exact file with `ferrux trust`.
+Do not approve one on a user's behalf without asking. `daemon stop` returns conflict
+while panes are running unless `--yes` is supplied. Doctor/status and commands targeting a qualified reference never start
 a daemon. Access-denied or busy endpoints never cause another daemon to start.
 
 | Command | Result / effect |

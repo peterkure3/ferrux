@@ -496,6 +496,7 @@ version = "0.1.2"
 dependencies = [
  "clap",
  "crossterm",
+ "ferrux-config",
  "ferrux-core",
  "ferrux-ipc",
  "ferrux-term",
@@ -504,6 +505,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "ferrux-config"
+version = "0.1.2"
+dependencies = [
+ "directories",
+ "serde",
+ "toml",
 ]
 
 [[package]]
@@ -518,6 +528,7 @@ name = "ferrux-daemon"
 version = "0.1.2"
 dependencies = [
  "ferrux-agent-detect",
+ "ferrux-config",
  "ferrux-core",
  "ferrux-ipc",
  "ferrux-notify",
@@ -570,6 +581,7 @@ version = "0.1.2"
 dependencies = [
  "crossterm",
  "directories",
+ "ferrux-config",
  "ferrux-core",
  "ferrux-ipc",
  "ferrux-term",

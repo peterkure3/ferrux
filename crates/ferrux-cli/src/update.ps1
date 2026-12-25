@@ -151,7 +151,7 @@ try {
     $active = @(Get-FerruxProcesses)
     if ($active.Count -gt 0) {
         $running = ($active | ForEach-Object { "{0} (PID {1})" -f $_.Name, $_.ProcessId }) -join ', '
-        throw "Close Ferrux's UI and daemon before updating so active terminal sessions are not stopped. Still running: $running"
+        throw "Close Ferrux's UI, then run 'ferrux daemon stop', before updating so active terminal sessions are not stopped. Still running: $running"
     }
 
     Invoke-Update -Release $release

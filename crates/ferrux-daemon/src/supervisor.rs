@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Notify};
 
 use ferrux_agent_detect::ProcessNameDetector;
 use ferrux_core::domain::agent::AgentKind;
@@ -103,6 +103,7 @@ pub struct PaneEntry {
 
 pub struct Supervisor {
     pub(crate) instance_id: String,
+    pub(crate) shutdown: Notify,
     pub(crate) automation: Mutex<crate::agent_control::AutomationState>,
     backend: ConPtyBackend,
     pub(crate) panes: Mutex<HashMap<u64, Arc<PaneEntry>>>,
@@ -114,6 +115,7 @@ impl Supervisor {
     pub fn new(notifier: Arc<dyn NotificationSink + Send + Sync>) -> Self {
         Self {
             instance_id: crate::agent_control::new_instance_id(),
+            shutdown: Notify::new(),
             automation: Mutex::new(crate::agent_control::AutomationState::default()),
             backend: ConPtyBackend::new(),
             panes: Mutex::new(HashMap::new()),
@@ -261,6 +263,33 @@ impl Supervisor {
         let _generation = entry.generation.read().unwrap();
         self.stop_entry(id, &entry)
     }
+    /// Stops every pane ahead of a daemon shutdown.
+    pub fn stop_all(&self, force: bool) -> io::Result<()> {
+        let entries: Vec<_> = self
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, entry)| (*id, entry.clone()))
+            .collect();
+        let running = entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.alive.load(Ordering::SeqCst) && entry.current_pid.lock().unwrap().is_some()
+            })
+            .count();
+        if running > 0 && !force {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{running} pane(s) still running; use --yes to stop them too"),
+            ));
+        }
+        for (id, entry) in entries {
+            self.stop_entry(id, &entry)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn stop_entry(&self, id: u64, entry: &Arc<PaneEntry>) -> io::Result<()> {
         entry.alive.store(false, Ordering::SeqCst);
         self.backend.kill(&entry.handle)?;
@@ -534,6 +563,18 @@ mod tests {
             assert!(contains_cursor_query(&mut tail, second));
             assert!(!contains_cursor_query(&mut tail, b"text"));
         }
+    }
+
+    #[test]
+    fn stopping_everything_needs_force_while_panes_run() {
+        let supervisor = Supervisor::new(Arc::new(Silent));
+        supervisor.stop_all(false).unwrap();
+        supervisor.spawn_pane("cmd.exe", 80, 24, None).unwrap();
+        let error = supervisor.stop_all(false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(supervisor.list().len(), 1);
+        supervisor.stop_all(true).unwrap();
+        assert!(supervisor.list().is_empty());
     }
 
     #[test]

@@ -14,6 +14,35 @@ pub struct Connection {
     pub instance_id: Option<String>,
 }
 
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// JSON callers must not receive anything on stderr.
+pub fn suppress_notes() {
+    QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub async fn stop(force: bool) -> Result<()> {
+    let mut client = connect(true).await?;
+    if !client.capabilities.iter().any(|c| c == "shutdown") {
+        return Err(AppError::new(
+            ErrorCode::ProtocolMismatch,
+            "this daemon version cannot be stopped remotely; end ferrux-daemon.exe instead",
+        ));
+    }
+    match client.request(&Request::Shutdown { force }).await? {
+        Response::Ok => {}
+        response => return Err(AppError::response(response)),
+    }
+    drop(client);
+    // Report success only once the endpoint is really gone.
+    loop {
+        match ClientOptions::new().open(pipe_name()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+}
+
 pub async fn connect(no_start: bool) -> Result<Connection> {
     let mut pipe = loop {
         match ClientOptions::new().open(pipe_name()) {
@@ -107,6 +136,14 @@ impl Connection {
 fn spawn_daemon() -> Result<()> {
     use std::os::windows::process::CommandExt;
     let daemon = std::env::current_exe()?.with_file_name("ferrux-daemon.exe");
+    if !QUIET.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::current_dir().is_ok_and(|cwd| ferrux_config::has_untrusted_manifest(&cwd))
+    {
+        eprintln!(
+            "note: this folder's {} was ignored; review it, then run: ferrux trust",
+            ferrux_config::MANIFEST_FILE
+        );
+    }
     // Child output must never contaminate JSON or keep a caller's capture pipe open.
     // Startup health and versions are available through doctor/status.
     std::process::Command::new(&daemon)

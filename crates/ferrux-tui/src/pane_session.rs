@@ -13,7 +13,11 @@ pub(crate) fn scrollback_lines() -> usize {
     std::env::var("FERRUX_SCROLLBACK_LINES")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(10_000)
+        .unwrap_or_else(|| {
+            ferrux_config::Config::load()
+                .unwrap_or_default()
+                .scrollback_lines
+        })
         .min(100_000)
 }
 
