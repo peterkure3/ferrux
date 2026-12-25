@@ -8,6 +8,7 @@ if (!(Test-Path -LiteralPath $taskCli) -or !(Test-Path -LiteralPath $taskDaemon)
 }
 $taskPreviousPipe = $env:FERRUX_PIPE_NAME
 $taskPreviousSession = $env:FERRUX_SESSION_DIR
+$taskPreviousConfig = $env:FERRUX_CONFIG
 $taskTemporary = Join-Path ([IO.Path]::GetTempPath()) ('ferrux-agent-smoke-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $taskTemporary | Out-Null
 $env:FERRUX_PIPE_NAME = '\\.\pipe\ferrux-smoke-' + [guid]::NewGuid().ToString('N')
@@ -94,13 +95,43 @@ try {
     $taskKilled = Invoke-AgentCli -CliArgs @('pane', 'kill', [string]$taskPane, '--yes')
     if (!$taskKilled.data.killed) { throw 'Kill not acknowledged.' }
     $taskPane = $null
-    Write-Output 'Agent CLI Windows smoke passed: create, ensure, list, preview, write/capture, events, deduplication, stale reference, typed error, kill.'
+    # An unapproved manifest must not run; approval must cover only that text.
+    $taskHeld = Invoke-AgentCli -CliArgs @('pane', 'create', '--shell', 'cmd.exe')
+    $taskRefused = Invoke-AgentCli -CliArgs @('daemon', 'stop') -ExpectedExit 5
+    if ($taskRefused.error.code -ne 'conflict') { throw 'Daemon stopped with a running pane.' }
+    $null = Invoke-AgentCli -CliArgs @('daemon', 'stop', '--yes')
+    if (!$taskProcess.WaitForExit(5000)) { throw 'Daemon did not exit after stop.' }
+    $env:FERRUX_CONFIG = Join-Path $taskTemporary 'config.toml'
+    $taskManifest = Join-Path $taskTemporary 'ferrux.json'
+    [IO.File]::WriteAllText($taskManifest, '{"panes":[{"shell":"cmd.exe"}]}')
+    foreach ($taskExpected in 0, 1) {
+        if ($taskExpected) {
+            Push-Location $taskTemporary
+            try { $null = Invoke-AgentCli -CliArgs @('trust') } finally { Pop-Location }
+        }
+        $taskProcess = Start-Process -FilePath $taskDaemon -WorkingDirectory $taskTemporary -WindowStyle Hidden -PassThru
+        $taskReadyBy = [DateTime]::UtcNow.AddSeconds(10)
+        do {
+            Start-Sleep -Milliseconds 100
+            $null = & $taskCli daemon status --json --no-start --timeout 500ms
+        } while ($LASTEXITCODE -ne 0 -and [DateTime]::UtcNow -lt $taskReadyBy)
+        Start-Sleep -Milliseconds 500
+        $taskCount = @((Invoke-AgentCli -CliArgs @('pane', 'list')).data.panes).Count
+        if ($taskCount -ne $taskExpected) { throw "Expected $taskExpected manifest pane(s), got $taskCount." }
+        $null = Invoke-AgentCli -CliArgs @('daemon', 'stop', '--yes')
+        if (!$taskProcess.WaitForExit(5000)) { throw 'Daemon did not exit after stop.' }
+    }
+    Write-Output 'Agent CLI Windows smoke passed: create, ensure, list, preview, write/capture, events, deduplication, stale reference, typed error, kill, daemon stop, manifest trust.'
 } finally {
     if ($null -ne $taskPane) { & $taskCli pane kill $taskPane --yes --json --no-start --timeout 2s | Out-Null }
     if ($null -ne $taskProcess -and !$taskProcess.HasExited) { $taskProcess.Kill(); $taskProcess.WaitForExit() }
     [Console]::InputEncoding = $taskPreviousEncoding
     $env:FERRUX_PIPE_NAME = $taskPreviousPipe
     $env:FERRUX_SESSION_DIR = $taskPreviousSession
+    $env:FERRUX_CONFIG = $taskPreviousConfig
+    foreach ($taskFile in 'ferrux.json', 'trusted.toml') {
+        Remove-Item -LiteralPath (Join-Path $taskTemporary $taskFile) -ErrorAction SilentlyContinue
+    }
     # Only this empty test directory is removed; no recursive deletion.
     Remove-Item -LiteralPath $taskTemporary
 }

@@ -1,5 +1,13 @@
-[daemon]
-pipe_name = "\\\\.\\pipe\\ferrux-daemon"
+# Ferrux settings. Copy to %USERPROFILE%\.ferrux\config.toml and edit.
+# Every entry is optional; these are the defaults.
 
-[shell]
-default = "cmd.exe"
+# Shell for new panes when --shell is not given, such as "pwsh.exe" or "cmd.exe".
+shell = "powershell.exe"
+
+# History lines kept per pane in the UI (0 disables, maximum 100000).
+# FERRUX_SCROLLBACK_LINES takes precedence.
+scrollback_lines = 10000
+
+# Stop a pane when its process tree uses more memory than this.
+# 0 turns the limit off. Read when the daemon starts.
+memory_limit_mb = 0

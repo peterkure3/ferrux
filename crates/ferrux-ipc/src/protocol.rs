@@ -93,6 +93,11 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
+    /// Additive; advertised as the `shutdown` capability. Refused with a
+    /// conflict while panes are running unless `force` is set.
+    Shutdown {
+        force: bool,
+    },
     /// After the daemon replies `Response::Ok`, the connection switches
     /// from framed JSON to a raw byte passthrough between the caller and
     /// the pane's PTY, until either side closes the pipe.

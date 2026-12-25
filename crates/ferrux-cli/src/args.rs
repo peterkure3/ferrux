@@ -22,10 +22,15 @@ pub struct Cli {
     pub command: Commands,
 }
 
+/// An invalid settings file is reported before the value is used.
+fn default_shell() -> String {
+    ferrux_config::Config::load().unwrap_or_default().shell
+}
+
 #[derive(Args, Clone)]
 pub struct LegacyCreate {
     /// Shell executable; no shell expression evaluation.
-    #[arg(long, default_value = "powershell.exe")]
+    #[arg(long, default_value_t = default_shell())]
     pub shell: String,
     #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u16).range(1..=1000))]
     pub cols: u16,
@@ -38,7 +43,7 @@ pub struct Open {
     #[arg(default_value = "default")]
     pub name: String,
     /// Shell for new panes; saved panes retain their shells.
-    #[arg(long, default_value = "powershell.exe")]
+    #[arg(long, default_value_t = default_shell())]
     pub shell: String,
 }
 
@@ -54,11 +59,13 @@ pub enum Commands {
         #[command(subcommand)]
         command: Workspace,
     },
-    /// Daemon diagnostics; never starts a daemon.
+    /// Inspect or stop the running daemon; never starts one.
     Daemon {
         #[command(subcommand)]
         command: Daemon,
     },
+    /// Approve this folder's ferrux.json so the daemon may launch its panes.
+    Trust,
     /// Check sibling binaries, endpoint and protocol without starting processes.
     Doctor,
     /// Legacy spelling of pane create. Example: ferrux new --shell cmd.exe --json
@@ -209,6 +216,12 @@ pub enum Workspace {
 pub enum Daemon {
     /// Check the running daemon without starting it. Example: ferrux daemon status --json
     Status,
+    /// Stop the daemon. Refused while panes are running unless --yes is given.
+    Stop {
+        /// Also stop every running pane.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 impl Commands {

@@ -64,6 +64,7 @@ pub async fn handle_connection(mut stream: NamedPipeServer, supervisor: Arc<Supe
                         "pane_control".into(),
                         "pane_automation".into(),
                         "pane_events".into(),
+                        "shutdown".into(),
                     ],
                 };
                 if write_message(&mut stream, &response).await.is_err()
@@ -104,6 +105,29 @@ pub async fn handle_connection(mut stream: NamedPipeServer, supervisor: Arc<Supe
                     Err(e) => Response::error(e),
                 };
                 if write_message(&mut stream, &response).await.is_err() {
+                    return;
+                }
+            }
+            Request::Shutdown { force } => {
+                let owner = supervisor.clone();
+                let response = match blocking(move || owner.stop_all(force)).await {
+                    Ok(()) => Response::Ok,
+                    Err(e) => Response::error(e),
+                };
+                let stopping = matches!(response, Response::Ok);
+                let written = write_message(&mut stream, &response).await;
+                if stopping {
+                    // Let the client read the reply before the process ends.
+                    let mut byte = [0];
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        stream.read(&mut byte),
+                    )
+                    .await;
+                    supervisor.shutdown.notify_one();
+                    return;
+                }
+                if written.is_err() {
                     return;
                 }
             }

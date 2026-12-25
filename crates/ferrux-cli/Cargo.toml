@@ -12,6 +12,7 @@ clap.workspace = true
 crossterm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ferrux-config = { version = "0.1.0", path = "../ferrux-config" }
 ferrux-core = { version = "0.1.0", path = "../ferrux-core" }
 ferrux-ipc = { version = "0.1.0", path = "../ferrux-ipc" }
 ferrux-tui = { version = "0.1.0", path = "../ferrux-tui" }

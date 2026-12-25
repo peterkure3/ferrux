@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 ferrux-agent-detect = { version = "0.1.0", path = "../ferrux-agent-detect" }
+ferrux-config = { version = "0.1.0", path = "../ferrux-config" }
 ferrux-core = { version = "0.1.0", path = "../ferrux-core" }
 ferrux-ipc = { version = "0.1.0", path = "../ferrux-ipc" }
 ferrux-notify = { version = "0.1.0", path = "../ferrux-notify" }
