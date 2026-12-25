@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use ferrux_agent_detect::ProcessNameDetector;
 use ferrux_core::domain::agent::AgentKind;
@@ -17,6 +17,8 @@ use ferrux_term::Emulator;
 const OUTPUT_CHANNEL_CAPACITY: usize = 1024;
 const SCROLLBACK_LINES: usize = 1000;
 const AGENT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Exited panes stay available for capture and exit codes, but only this many.
+const MAX_EXITED_PANES: usize = 32;
 
 /// A Device Status Report / Cursor Position Report query (`ESC[6n`).
 /// ConPTY's conhost sends this on startup and blocks further rendering
@@ -26,19 +28,29 @@ const AGENT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CURSOR_POSITION_QUERY: &[u8] = b"\x1b[6n";
 
 fn answer_cursor_position_queries(
+    tail: &mut Vec<u8>,
     chunk: &[u8],
     emulator: &Arc<Mutex<Emulator>>,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
 ) {
-    if !chunk
-        .windows(CURSOR_POSITION_QUERY.len())
-        .any(|window| window == CURSOR_POSITION_QUERY)
-    {
+    if !contains_cursor_query(tail, chunk) {
         return;
     }
     let (row, col) = emulator.lock().unwrap().screen().cursor_position();
     let response = format!("\x1b[{};{}R", row + 1, col + 1);
     let _ = writer.lock().unwrap().write_all(response.as_bytes());
+}
+
+/// `tail` carries the last bytes of the previous read, because a query can be
+/// split across two reads.
+fn contains_cursor_query(tail: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    tail.extend_from_slice(chunk);
+    let found = tail
+        .windows(CURSOR_POSITION_QUERY.len())
+        .any(|window| window == CURSOR_POSITION_QUERY);
+    let keep = tail.len().min(CURSOR_POSITION_QUERY.len() - 1);
+    tail.drain(..tail.len() - keep);
+    found
 }
 
 /// Takes a freshly-constructed `Arc<Mutex<T>>` (refcount 1) and returns
@@ -74,6 +86,12 @@ pub struct PaneEntry {
     /// under this pane — changes across restarts.
     pub(crate) current_pid: Mutex<Option<u32>>,
     pub(crate) current_size: Mutex<(u16, u16)>,
+    /// Size asked for at creation. Attached clients change `current_size`.
+    pub(crate) requested_size: (u16, u16),
+    /// Becomes true once no process will run in this pane again and all of
+    /// its output has been published.
+    pub(crate) closed: watch::Sender<bool>,
+    exited_at: Mutex<Option<std::time::Instant>>,
     /// Whether the reader thread should relaunch `shell` when the
     /// process dies rather than ending the pane.
     pub(crate) restart: bool,
@@ -172,6 +190,9 @@ impl Supervisor {
             agent_kind,
             current_pid: Mutex::new(child_pid),
             current_size: Mutex::new((cols, rows)),
+            requested_size: (cols, rows),
+            closed: watch::channel(false).0,
+            exited_at: Mutex::new(None),
             restart,
             alive,
         });
@@ -195,7 +216,9 @@ impl Supervisor {
         spawn_reader_thread(entry.clone(), reader);
         spawn_exit_monitor(entry.clone());
 
-        self.panes.lock().unwrap().insert(id, entry);
+        let mut panes = self.panes.lock().unwrap();
+        panes.insert(id, entry);
+        evict_exited(&mut panes, MAX_EXITED_PANES);
         Ok(id)
     }
 
@@ -276,6 +299,19 @@ impl Supervisor {
     }
 }
 
+/// Drops the longest-exited panes beyond `limit`; running panes are never touched.
+fn evict_exited(panes: &mut HashMap<u64, Arc<PaneEntry>>, limit: usize) {
+    let mut exited: Vec<_> = panes
+        .iter()
+        .filter_map(|(id, entry)| entry.exited_at.lock().unwrap().map(|at| (at, *id)))
+        .collect();
+    exited.sort_unstable();
+    let excess = exited.len().saturating_sub(limit);
+    for (_, id) in exited.into_iter().take(excess) {
+        panes.remove(&id);
+    }
+}
+
 /// ConPTY stays open until its master is dropped, even after child exit.
 /// Poll the child independently so the reader can drain and observe EOF.
 fn spawn_exit_monitor(entry: Arc<PaneEntry>) {
@@ -321,6 +357,7 @@ fn spawn_reader_thread(entry: Arc<PaneEntry>, mut reader: Box<dyn Read + Send>) 
     std::thread::spawn(move || {
         loop {
             let mut buf = [0u8; 4096];
+            let mut query_tail = Vec::new();
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -339,6 +376,7 @@ fn spawn_reader_thread(entry: Arc<PaneEntry>, mut reader: Box<dyn Read + Send>) 
                             }
                         }
                         answer_cursor_position_queries(
+                            &mut query_tail,
                             chunk,
                             &entry.emulator,
                             &entry.handle.writer,
@@ -418,6 +456,8 @@ fn spawn_reader_thread(entry: Arc<PaneEntry>, mut reader: Box<dyn Read + Send>) 
         }
         entry.alive.store(false, Ordering::SeqCst);
         *entry.current_pid.lock().unwrap() = None;
+        *entry.exited_at.lock().unwrap() = Some(std::time::Instant::now());
+        entry.closed.send_replace(true);
     });
 }
 
@@ -472,6 +512,49 @@ pub async fn run_agent_detection(supervisor: Arc<Supervisor>) {
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Silent;
+    impl NotificationSink for Silent {
+        fn notify(&self, _: Notification) {}
+    }
+
+    #[test]
+    fn cursor_queries_split_across_reads_are_answered_once() {
+        for split in 1..CURSOR_POSITION_QUERY.len() {
+            let mut tail = Vec::new();
+            let (first, second) = CURSOR_POSITION_QUERY.split_at(split);
+            assert!(!contains_cursor_query(&mut tail, first));
+            assert!(contains_cursor_query(&mut tail, second));
+            assert!(!contains_cursor_query(&mut tail, b"text"));
+        }
+    }
+
+    #[test]
+    fn only_the_longest_exited_panes_are_evicted() {
+        let supervisor = Supervisor::new(Arc::new(Silent));
+        let ids: Vec<_> = (0..3)
+            .map(|_| supervisor.spawn_pane("cmd.exe", 80, 24, None).unwrap())
+            .collect();
+        let now = std::time::Instant::now();
+        for (age, id) in [(1, ids[0]), (9, ids[1])] {
+            *supervisor.get(id).unwrap().exited_at.lock().unwrap() =
+                Some(now - Duration::from_millis(age));
+        }
+        evict_exited(&mut supervisor.panes.lock().unwrap(), 2);
+        assert_eq!(supervisor.list().len(), 3);
+        let evicted = supervisor.get(ids[1]).unwrap();
+        evict_exited(&mut supervisor.panes.lock().unwrap(), 1);
+        assert!(supervisor.get(ids[1]).is_none());
+        let _ = supervisor.stop_entry(ids[1], &evicted);
+        for id in [ids[0], ids[2]] {
+            supervisor.kill(id).unwrap();
         }
     }
 }

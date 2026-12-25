@@ -49,8 +49,9 @@ generation. Stale targets return conflict, even with `kill --if-exists`. Hosted
 children receive their own reference in `FERRUX_PANE_REF`.
 
 Named panes use a daemon-wide namespace. Ensure returns `changed:false` for an
-existing compatible live pane. Different arguments, cwd, dimensions, or a stopped
-process return conflict. Removing the pane releases its name. Cwd must be an
+existing compatible live pane. Different arguments, cwd, requested dimensions, or a
+stopped process return conflict. A client resizing the pane later does not affect
+reuse. Removing the pane releases its name. Cwd must be an
 existing directory. Executable arguments are passed directly; shell evaluation
 happens only when you explicitly launch a shell with its execution arguments.
 Agent launches allow up to 64 arguments/16 KiB, dimensions up to 1000 in either
@@ -97,6 +98,7 @@ Omitting `--since` starts at the current end of the stream. Cursors are opaque
 and scoped to the pane generation. Reuse the final `next_cursor` or the last
 event cursor for that exact reference.
 
+Output that no client has seen yet is merged into one `output_changed` notice.
 The daemon retains 256 notices per generation. A `gap` record reports how
 many notices were missed, followed by an `end` record with reason `gap` and
 no resume cursor. Capture again to establish a new cursor. If the pane restarts

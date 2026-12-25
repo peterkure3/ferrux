@@ -51,6 +51,9 @@ async fn main() {
         output::failure(&error, as_json);
         std::process::exit(error.exit_code());
     }
+    // Tokio cannot cancel a pending console read, so returning after a raw
+    // attach would hang until the user pressed a key.
+    std::process::exit(0);
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -213,6 +216,12 @@ async fn control(command: Commands, as_json: bool, no_start: bool) -> Result<()>
 async fn attach_passthrough(client: NamedPipeClient) -> io::Result<()> {
     crossterm::terminal::enable_raw_mode()?;
     let result = run_passthrough_loop(client).await;
+    // The child may have left modes enabled that the host shell cannot use.
+    use std::io::Write;
+    let _ = io::stdout().write_all(
+        b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?25h\x1b[0m",
+    );
+    let _ = io::stdout().flush();
     let restore = crossterm::terminal::disable_raw_mode();
     result.and(restore)
 }
@@ -236,6 +245,7 @@ async fn run_passthrough_loop(client: NamedPipeClient) -> io::Result<()> {
         loop {
             match pipe_read.read(&mut buf).await {
                 Ok(0) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
                 Ok(n) => {
                     stdout.write_all(&buf[..n]).await?;
                     stdout.flush().await?;

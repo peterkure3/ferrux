@@ -239,13 +239,33 @@ pub fn validate_launch_spec(spec: &mut LaunchSpec) -> io::Result<()> {
     if !cwd.is_dir() {
         return Err(invalid("cwd must be an existing directory"));
     }
-    spec.cwd = cwd.to_string_lossy().into_owned();
+    spec.cwd = plain_path(&cwd.to_string_lossy());
     Ok(())
+}
+
+/// `canonicalize` returns verbatim `\\?\` paths on Windows. cmd.exe rejects
+/// those as a working directory and silently starts in the Windows directory.
+pub fn plain_path(path: &str) -> String {
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    match path.strip_prefix(r"\\?\") {
+        Some(drive) if drive.as_bytes().get(1) == Some(&b':') => drive.to_owned(),
+        _ => path.to_owned(),
+    }
 }
 
 #[cfg(test)]
 mod automation_tests {
     use super::*;
+    #[test]
+    fn working_directories_are_usable_by_cmd() {
+        assert_eq!(plain_path(r"\\?\C:\repo"), r"C:\repo");
+        assert_eq!(plain_path(r"\\?\UNC\host\share"), r"\\host\share");
+        assert_eq!(plain_path(r"C:\repo"), r"C:\repo");
+        // Volume GUID paths have no drive-letter spelling to fall back to.
+        assert_eq!(plain_path(r"\\?\Volume{1}\x"), r"\\?\Volume{1}\x");
+    }
     #[test]
     fn references_require_instance_and_generation_and_workspace_paths_are_confined() {
         assert!("11111111-1111-4111-8111-111111111111/1/2"

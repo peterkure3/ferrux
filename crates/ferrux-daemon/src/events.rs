@@ -22,6 +22,9 @@ pub(crate) struct Events {
 struct State {
     generation: u64,
     next: u64,
+    /// Highest sequence a client may already hold a cursor for. Output is only
+    /// merged into newer entries, so a delivered event never changes.
+    exposed: u64,
     entries: VecDeque<PaneEvent>,
     end: Option<EventEnd>,
 }
@@ -32,6 +35,7 @@ impl Default for Events {
             state: Mutex::new(State {
                 generation: 1,
                 next: 1,
+                exposed: 0,
                 entries: VecDeque::new(),
                 end: None,
             }),
@@ -62,6 +66,7 @@ impl Events {
         *self.state.lock().unwrap() = State {
             generation,
             next: 1,
+            exposed: 0,
             entries: VecDeque::new(),
             end: None,
         };
@@ -69,7 +74,7 @@ impl Events {
     }
 
     pub fn cursor(&self, reference: &str) -> String {
-        cursor(reference, self.state.lock().unwrap().next - 1)
+        cursor(reference, self.state.lock().unwrap().expose_latest())
     }
 }
 
@@ -81,7 +86,22 @@ enum Read {
 }
 
 impl State {
+    fn expose_latest(&mut self) -> u64 {
+        self.exposed = self.next - 1;
+        self.exposed
+    }
+
     fn push(&mut self, event: PaneEvent) {
+        if self.exposed < self.next - 1 {
+            if let (
+                Some(PaneEvent::OutputChanged { bytes: total }),
+                PaneEvent::OutputChanged { bytes },
+            ) = (self.entries.back_mut(), &event)
+            {
+                *total += bytes;
+                return;
+            }
+        }
         if self.entries.len() == RETAINED {
             self.entries.pop_front();
         }
@@ -89,7 +109,7 @@ impl State {
         self.next += 1;
     }
 
-    fn read(&self, generation: u64, after: u64) -> Read {
+    fn read(&mut self, generation: u64, after: u64) -> Read {
         if self.generation != generation {
             return Read::End(EventEnd::ReferenceChanged);
         }
@@ -99,6 +119,7 @@ impl State {
             return Read::Gap(first - wanted);
         }
         if let Some(event) = self.entries.get((wanted - first) as usize) {
+            self.exposed = self.exposed.max(wanted);
             return Read::Item(event.clone());
         }
         self.end.clone().map_or(Read::Wait, Read::End)
@@ -185,7 +206,7 @@ fn prepare(
     }
     let (entry, parsed) = supervisor.resolve(reference)?;
     let generation = parsed.generation;
-    let state = entry.events.state.lock().unwrap();
+    let mut state = entry.events.state.lock().unwrap();
     if state.generation != generation {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -208,7 +229,7 @@ fn prepare(
             .filter(|seq| *seq < state.next)
             .ok_or_else(|| invalid("invalid or future event cursor"))?
     } else {
-        state.next - 1
+        state.expose_latest()
     };
     Ok((entry.clone(), generation, after))
 }
@@ -218,12 +239,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unseen_output_is_merged_but_delivered_events_never_change() {
+        let events = Events::default();
+        for _ in 0..RETAINED * 4 {
+            events.push(PaneEvent::OutputChanged { bytes: 2 });
+        }
+        let total = RETAINED * 8;
+        assert!(matches!(
+            events.state.lock().unwrap().read(1, 0),
+            Read::Item(PaneEvent::OutputChanged { bytes }) if bytes == total
+        ));
+        events.push(PaneEvent::OutputChanged { bytes: 5 });
+        let mut state = events.state.lock().unwrap();
+        assert!(matches!(
+            state.read(1, 0),
+            Read::Item(PaneEvent::OutputChanged { bytes }) if bytes == total
+        ));
+        assert!(matches!(
+            state.read(1, 1),
+            Read::Item(PaneEvent::OutputChanged { bytes: 5 })
+        ));
+    }
+
+    #[test]
     fn retained_ring_detects_gaps_and_generation_changes() {
         let events = Events::default();
         for _ in 0..RETAINED + 1 {
             events.push(PaneEvent::OutputChanged { bytes: 8 });
+            events.cursor("pane"); // A held cursor prevents merging.
         }
-        let state = events.state.lock().unwrap();
+        let mut state = events.state.lock().unwrap();
         assert!(matches!(state.read(1, 0), Read::Gap(1)));
         assert!(matches!(
             state.read(1, 1),
