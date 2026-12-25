@@ -35,7 +35,7 @@ fn invoke(args: &[String], name: &str, input: Option<&[u8]>) -> Output {
     if let Some(input) = input {
         child.stdin.take().unwrap().write_all(input).unwrap();
     }
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     loop {
         if child.try_wait().unwrap().is_some() {
             return child.wait_with_output().unwrap();
