@@ -35,6 +35,7 @@ a daemon. Access-denied or busy endpoints never cause another daemon to start.
 | `pane write REF --stdin [--enter] [--mode literal\|paste]` | Accept at most 16 KiB UTF-8 and write it once; no implicit Enter |
 | `pane kill REF --dry-run` | Describe the exact target without changing it |
 | `pane kill REF --yes [--if-exists]` | Stop the exact process incarnation; optionally accept an absent pane |
+| `config [show]` / `config set KEY VALUE` / `config unset KEY` | Settings, their file and installed shells; `set` changes the user's defaults, so ask first |
 | `workspace list` | Saved layout names, not live daemon sessions |
 | `doctor` / `daemon status` | Versions, instance ID, protocol, capabilities, endpoint, diagnostic log path |
 

@@ -9,3 +9,15 @@
 - Worked: Native MSVC workspace checks and 118 tests, release grid and isolated four-shell daemon. Codex startup worked. Claude reached trust confirmation. See docs/terminal-compatibility.md and docs/performance/baseline.md.
 - Failed - don't retry: Default windows_x86_64_msvc 0.24 build script was denied locally. Use the command-line override in docs/testing/windows-validation.md. Sandbox denied daemon contract startup. Windows pr-wait needs a native file lock adapter.
 - Next: Profile active-grid redraw and input latency, preserve pending control sequences across attach, and validate interactive agent workflows in an authorized workspace.
+
+## UI screenshot run
+- Done: Captured the release TUI on performance/terminal-engine to target/ui-review/ferrux-ui.png (untracked).
+- Worked: scripts/launch-ui-review.ps1, pane write for demo content, then PrintWindow on the review window. Fragmented UTF-8, dim, truecolor and git colors rendered correctly.
+- Failed - don't retry: Launching from an agent shell with NO_COLOR=1 gives a monochrome UI. Remove NO_COLOR first.
+- Next: No screenshot follow-up. Continue the terminal engine items above.
+
+## Updates.md findings run
+- Done: Attach now replays history (snapshot_with_history), a shorter pane keeps scrolled-off rows, panes are numbered per workspace with the daemon ID as #N plus a "running elsewhere" count, `ferrux config show/set/unset`, color_mode and sidebar settings, splits use the configured shell, raw `ferrux attach` follows the window size. UI smoke covers history and pane sizes.
+- Worked: Comparing old and new release binaries with the same live script found which diagnoses were real. Test executables are under target/debug/build/*/*/out; run them from their crate directories in parallel.
+- Failed - don't retry: Do not vendor vt100 for scroll regions: this ConPTY consumes DECSTBM and sends plain scrolling. crossterm's Resize +1 is correct. TUI resize was not reproducible in Windows Terminal or classic conhost, on 0.1.2 or this branch; the reporter's screenshot is gone. An older build rejects a config file containing the new keys.
+- Next: Get a reproduction of the TUI resize report. Publish a release: installed 0.1.2 (2026-11-17) lacks these and the December fixes. Run windows_ui_smoke in CI (clipboard steps were not run locally).

@@ -207,6 +207,31 @@ impl Emulator {
         bytes
     }
 
+    /// Like `snapshot`, preceded by the retained history, for a client that
+    /// starts with an empty terminal of the same size.
+    pub fn snapshot_with_history(&self) -> Vec<u8> {
+        let mut parser = vt100::Parser::new(1, 1, 0);
+        *parser.screen_mut() = self.screen().clone();
+        // History belongs to the primary screen.
+        parser.process(b"\x1b[?47l");
+        let screen = parser.screen_mut();
+        let (rows, cols) = screen.size();
+        screen.set_scrollback(usize::MAX);
+        let history = screen.scrollback();
+        let mut bytes = Vec::new();
+        if history > 0 {
+            for offset in (1..=history).rev() {
+                screen.set_scrollback(offset);
+                bytes.extend(screen.rows_formatted(0, cols).next().unwrap_or_default());
+                bytes.extend_from_slice(b"\x1b[m\r\n");
+            }
+            // Push the last lines off the screen before it is redrawn.
+            bytes.extend(b"\r\n".repeat(usize::from(rows) - 1));
+        }
+        bytes.extend(self.snapshot());
+        bytes
+    }
+
     /// Bounded retained terminal text; this does not mutate the live viewport.
     pub fn capture(&self, tail: Option<u16>) -> (String, bool, bool) {
         let mut screen = self.screen().clone();
@@ -244,6 +269,16 @@ impl Emulator {
         if self.screen().size() != (rows, cols) {
             self.generation = self.generation.wrapping_add(1);
             self.parser.callbacks_mut().freeze = None;
+            // vt100 cuts rows off the bottom. Scroll first, so the rows that no
+            // longer fit above the cursor become history instead of vanishing.
+            let (height, _) = self.screen().size();
+            let (row, col) = self.screen().cursor_position();
+            if row >= rows && !self.screen().alternate_screen() {
+                let excess = row + 1 - rows;
+                let scroll = "\n".repeat(usize::from(excess));
+                self.parser
+                    .process(format!("\x1b[{height}H{scroll}\x1b[{rows};{}H", col + 1).as_bytes());
+            }
             self.parser.screen_mut().set_size(rows, cols);
         }
     }

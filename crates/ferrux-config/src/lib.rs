@@ -8,11 +8,44 @@ use serde::{Deserialize, Serialize};
 pub const MANIFEST_FILE: &str = "ferrux.json";
 const MAX_SCROLLBACK_LINES: usize = 100_000;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorMode {
+    Auto,
+    Rgb,
+    #[serde(rename = "256")]
+    Indexed,
+    Mono,
+}
+
+impl ColorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Rgb => "rgb",
+            Self::Indexed => "256",
+            Self::Mono => "mono",
+        }
+    }
+}
+
+/// Every setting, in the order it is shown.
+pub const KEYS: [&str; 5] = [
+    "shell",
+    "scrollback_lines",
+    "color_mode",
+    "sidebar",
+    "memory_limit_mb",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub shell: String,
     pub scrollback_lines: usize,
+    pub color_mode: ColorMode,
+    /// Whether the sidebar is shown when a workspace opens.
+    pub sidebar: bool,
     /// Zero disables the memory watchdog.
     pub memory_limit_mb: u64,
 }
@@ -23,6 +56,8 @@ impl Default for Config {
             // Ships with every Windows install, unlike pwsh.exe.
             shell: "powershell.exe".into(),
             scrollback_lines: 10_000,
+            color_mode: ColorMode::Auto,
+            sidebar: true,
             memory_limit_mb: 0,
         }
     }
@@ -40,19 +75,115 @@ impl Config {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
+        Self::parse(path, &text)
+    }
+
+    fn parse(path: &Path, text: &str) -> io::Result<Self> {
         let invalid = |message: String| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{}: {message}", path.display()),
             )
         };
-        let mut config: Self = toml::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+        let mut config: Self = toml::from_str(text).map_err(|e| invalid(e.to_string()))?;
         if config.shell.trim().is_empty() {
             return Err(invalid("shell must not be empty".into()));
         }
         config.scrollback_lines = config.scrollback_lines.min(MAX_SCROLLBACK_LINES);
         Ok(config)
     }
+}
+
+/// Changes one setting, keeping the rest of the file and its comments.
+/// `None` returns the setting to its default. Nothing is written unless the
+/// resulting file is valid.
+pub fn update(key: &str, value: Option<&str>) -> io::Result<Config> {
+    update_in(&config_path()?, key, value)
+}
+
+fn update_in(path: &Path, key: &str, value: Option<&str>) -> io::Result<Config> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+    if !KEYS.contains(&key) {
+        return Err(invalid(format!(
+            "unknown setting {key}; choose one of: {}",
+            KEYS.join(", ")
+        )));
+    }
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            include_str!("../../../config/default.toml").to_owned()
+        }
+        Err(error) => return Err(error),
+    };
+    let entry = value.map(|value| {
+        let quoted = matches!(key, "shell" | "color_mode");
+        let value = if quoted {
+            toml::Value::String(value.to_owned()).to_string()
+        } else {
+            value.to_owned()
+        };
+        format!("{key} = {value}")
+    });
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    // Settings are a flat list, so each one is a single `key = value` line.
+    let existing = lines.iter().position(|line| {
+        line.split_once('=')
+            .is_some_and(|(name, _)| name.trim() == key)
+    });
+    match (existing, entry) {
+        (Some(index), Some(entry)) => lines[index] = entry,
+        (Some(index), None) => {
+            lines.remove(index);
+        }
+        (None, Some(entry)) => lines.push(entry),
+        (None, None) => {}
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    let config = Config::parse(path, &text)?;
+    write_atomic(path, &text)?;
+    Ok(config)
+}
+
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&temporary, text)?;
+    fs::rename(&temporary, path)
+}
+
+/// Finds a program the way Windows would when launching it by name.
+pub fn find_program(name: &str) -> Option<PathBuf> {
+    let candidates = |base: PathBuf| {
+        let mut with_exe = base.clone().into_os_string();
+        with_exe.push(".exe");
+        [base, with_exe.into()]
+            .into_iter()
+            .find(|path| path.is_file())
+    };
+    if name.contains(['\\', '/']) {
+        return candidates(name.into());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .find_map(|folder| candidates(folder.join(name)))
+}
+
+/// Common shells present on this machine.
+pub fn installed_shells() -> Vec<&'static str> {
+    [
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "bash.exe",
+        "nu.exe",
+        "wsl.exe",
+    ]
+    .into_iter()
+    .filter(|name| find_program(name).is_some())
+    .collect()
 }
 
 /// `FERRUX_CONFIG` overrides the location, mainly for tests.
@@ -117,12 +248,7 @@ fn trust_in(path: &Path, directory: &Path, manifest: &str) -> io::Result<()> {
         .manifests
         .insert(key(directory)?, manifest.to_owned());
     let text = toml::to_string(&trusted).map_err(io::Error::other)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    fs::write(&temporary, text)?;
-    fs::rename(&temporary, path)
+    write_atomic(path, &text)
 }
 
 fn is_trusted_in(path: &Path, directory: &Path, manifest: &str) -> bool {
@@ -166,6 +292,52 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert!(error.to_string().contains("config.toml"));
         }
+    }
+
+    #[test]
+    fn updates_keep_comments_and_refuse_invalid_values() {
+        let path = folder("update").join("config.toml");
+        let _ = fs::remove_file(&path);
+        let config = update_in(&path, "shell", Some(r"C:\Tools\it's nu.exe")).unwrap();
+        assert_eq!(config.shell, r"C:\Tools\it's nu.exe");
+        assert_eq!(Config::load_from(&path).unwrap(), config);
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("# Ferrux settings"));
+
+        fs::write(&path, "# mine\nsidebar=false # keep off").unwrap();
+        update_in(&path, "color_mode", Some("256")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# mine\nsidebar=false # keep off\ncolor_mode = \"256\"\n"
+        );
+        for (key, value) in [
+            ("color_mode", "pink"),
+            ("sidebar", "maybe"),
+            ("scrollback_lines", "-1"),
+            (
+                "scrollback_lines",
+                "5\nshell = 'injected.exe'\nsidebar = true",
+            ),
+            ("shell", " "),
+            ("shel", "cmd.exe"),
+        ] {
+            let before = fs::read_to_string(&path).unwrap();
+            let error = update_in(&path, key, Some(value)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{key}={value}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        }
+        let config = update_in(&path, "sidebar", None).unwrap();
+        assert!(config.sidebar);
+        assert_eq!(config.color_mode, ColorMode::Indexed);
+    }
+
+    #[test]
+    fn programs_are_found_by_name_or_path() {
+        let cmd = find_program("cmd").unwrap();
+        assert!(find_program(cmd.to_str().unwrap()).is_some());
+        assert!(installed_shells().contains(&"cmd.exe"));
+        assert_eq!(find_program("ferrux-no-such-shell.exe"), None);
     }
 
     #[test]

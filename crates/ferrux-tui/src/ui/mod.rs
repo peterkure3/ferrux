@@ -276,8 +276,10 @@ fn render_overlay(frame: &mut Frame<'_>, state: &UiState) {
             vec![
                 "Theme: FerruxDark / Football Heritage".into(),
                 format!("Color mode: {:?}", theme.mode),
-                "FERRUX_COLOR_MODE=rgb | 256 | mono".into(),
-                "NO_COLOR disables UI color accents".into(),
+                format!(
+                    "Shell for new panes: {}",
+                    ferrux_config::Config::load().unwrap_or_default().shell
+                ),
                 format!(
                     "Scrollback: {} lines per terminal",
                     crate::pane_session::scrollback_lines()
@@ -297,7 +299,12 @@ fn render_overlay(frame: &mut Frame<'_>, state: &UiState) {
                         .map(|path| path.display().to_string())
                         .unwrap_or_else(|_| "unavailable".into())
                 ),
-                "Esc closes this read-only view".into(),
+                String::new(),
+                "Change these from any shell, then reopen Ferrux:".into(),
+                "  ferrux config".into(),
+                "  ferrux config set shell pwsh.exe".into(),
+                String::new(),
+                "Esc closes this view".into(),
             ],
         ),
         Overlay::Workspaces => {
@@ -343,6 +350,16 @@ fn render_overlay(frame: &mut Frame<'_>, state: &UiState) {
         ),
         area,
     );
+}
+
+/// Position within the workspace, starting at 1. Daemon pane IDs are shared by
+/// every workspace and never reused, so they are a poor label.
+pub fn pane_number(workspace: &Workspace, id: PaneId) -> usize {
+    workspace
+        .panes
+        .iter()
+        .position(|pane| pane.id == id)
+        .map_or(0, |index| index + 1)
 }
 
 pub fn shell_label(shell: &str) -> &str {

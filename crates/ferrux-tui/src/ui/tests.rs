@@ -156,6 +156,42 @@ fn sidebar_selection_scroll_and_unknown_lifecycle_are_real_state() {
 }
 
 #[test]
+fn panes_are_numbered_within_the_workspace_and_others_are_counted() {
+    let mut workspace = workspace();
+    workspace.panes[0].id = PaneId(41);
+    workspace.panes[1].id = PaneId(57);
+    workspace.root = Some(SplitNode::Leaf(PaneId(41)));
+    let mut state = UiState::default();
+    for (id, running) in [(41, true), (57, true), (3, true), (4, false)] {
+        state.statuses.insert(
+            PaneId(id),
+            PaneStatus {
+                running: Some(running),
+                agent: None,
+            },
+        );
+    }
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal
+        .draw(|frame| {
+            render(
+                frame,
+                &workspace,
+                Some(PaneId(41)),
+                &mut state,
+                |_, _, _| {},
+            )
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    assert!(text.contains("1 powershell.exe #41"));
+    assert!(text.contains("2 cmd.exe #57"));
+    assert!(text.contains("1 running elsewhere"));
+    assert_eq!(pane_number(&workspace, PaneId(57)), 2);
+}
+
+#[test]
 fn responsive_header_and_footer_do_not_overflow_unicode_metadata() {
     for width in [20, 40, 80, 100, 120, 160] {
         let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();

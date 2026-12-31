@@ -195,7 +195,7 @@ async fn run_attach(
     let writer = entry.handle.writer.clone();
     // The reader publishes while holding this same lock, so bytes in the
     // snapshot cannot also appear in the newly subscribed stream.
-    let (mut rx, snapshot) = snapshot_and_subscribe(&entry);
+    let (mut rx, snapshot) = snapshot_and_subscribe(&entry, true);
     let mut closed = entry.closed.subscribe();
 
     let read_task = tokio::spawn(async move {
@@ -255,7 +255,8 @@ async fn run_attach(
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Dropping arbitrary escape-sequence bytes corrupts
                     // terminal state. Recover from the authoritative grid.
-                    let (new_rx, snapshot) = snapshot_and_subscribe(&entry);
+                    // This client already has the history.
+                    let (new_rx, snapshot) = snapshot_and_subscribe(&entry, false);
                     rx = new_rx;
                     if write_half.write_all(&snapshot).await.is_err() {
                         break;
@@ -274,10 +275,18 @@ async fn run_attach(
     }
 }
 
-fn snapshot_and_subscribe(entry: &PaneEntry) -> (broadcast::Receiver<Arc<[u8]>>, Vec<u8>) {
+fn snapshot_and_subscribe(
+    entry: &PaneEntry,
+    history: bool,
+) -> (broadcast::Receiver<Arc<[u8]>>, Vec<u8>) {
     let emulator = entry.emulator.lock().unwrap();
     let rx = entry.output_tx.subscribe();
-    (rx, emulator.snapshot())
+    let snapshot = if history {
+        emulator.snapshot_with_history()
+    } else {
+        emulator.snapshot()
+    };
+    (rx, snapshot)
 }
 
 #[cfg(test)]
