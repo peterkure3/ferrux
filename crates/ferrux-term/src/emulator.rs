@@ -3,10 +3,17 @@
 pub struct Emulator {
     parser: vt100::Parser<TerminalModes>,
     scrollback_limit: usize,
+    utf8: [u8; 4],
+    pending: usize,
+    generation: u64,
 }
+
+const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 struct TerminalModes {
     alternate_scroll: bool,
+    freeze: Option<(std::time::Instant, vt100::Screen)>,
+    presentation: bool,
 }
 
 impl Default for TerminalModes {
@@ -15,6 +22,8 @@ impl Default for TerminalModes {
         // Match terminal-host alternate scrolling unless the child disables it.
         Self {
             alternate_scroll: true,
+            freeze: None,
+            presentation: false,
         }
     }
 }
@@ -22,15 +31,60 @@ impl Default for TerminalModes {
 impl vt100::Callbacks for TerminalModes {
     fn unhandled_csi(
         &mut self,
-        _: &mut vt100::Screen,
+        screen: &mut vt100::Screen,
         first: Option<u8>,
         _: Option<u8>,
         params: &[&[u16]],
         command: char,
     ) {
-        if first == Some(b'?') && params.contains(&&[1007][..]) && matches!(command, 'h' | 'l') {
-            self.alternate_scroll = command == 'h';
+        if first != Some(b'?') || !matches!(command, 'h' | 'l') {
+            return;
         }
+        let on = command == 'h';
+        for param in params {
+            match **param {
+                [1007] => self.alternate_scroll = on,
+                [2026] if self.presentation => {
+                    if !on {
+                        self.freeze = None;
+                    } else if self
+                        .freeze
+                        .as_ref()
+                        .is_none_or(|(start, _)| start.elapsed() >= SYNC_TIMEOUT)
+                    {
+                        // Keep just a visible frame, never clone the history per update.
+                        let (rows, cols) = screen.size();
+                        let mut frame = vt100::Parser::new(rows, cols, 0);
+                        frame.process(&screen.state_formatted());
+                        self.freeze = Some((std::time::Instant::now(), frame.screen().clone()));
+                    }
+                }
+                [1047] | [1048] => {
+                    // Use vt100's native grid and saved cursor slots.
+                    let seq: &[u8] = match (param[0], on) {
+                        (1047, true) => b"\x1b[?47h",
+                        (1047, false) if screen.alternate_screen() => b"\x1b[2J\x1b[?47l",
+                        (1047, false) => continue,
+                        (_, true) => b"\x1b7",
+                        (_, false) => b"\x1b8",
+                    };
+                    let mut bridge = vt100::Parser::new(1, 1, 0);
+                    std::mem::swap(bridge.screen_mut(), screen);
+                    bridge.process(seq);
+                    std::mem::swap(bridge.screen_mut(), screen);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn utf8_width(byte: u8) -> usize {
+    match byte {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 1,
     }
 }
 
@@ -38,17 +92,83 @@ impl Emulator {
     pub fn new(rows: u16, cols: u16, scrollback_len: usize) -> Self {
         Self {
             scrollback_limit: scrollback_len,
+            utf8: [0; 4],
+            pending: 0,
+            generation: 0,
             parser: vt100::Parser::new_with_callbacks(
-                rows,
-                cols,
+                rows.max(1),
+                cols.max(2),
                 scrollback_len,
                 TerminalModes::default(),
             ),
         }
     }
 
-    pub fn process(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+    pub fn for_display(rows: u16, cols: u16, history: usize) -> Self {
+        let mut emulator = Self::new(rows, cols, history);
+        emulator.parser.callbacks_mut().presentation = true;
+        emulator
+    }
+
+    pub fn frozen(&self) -> bool {
+        self.parser
+            .callbacks()
+            .freeze
+            .as_ref()
+            .is_some_and(|(start, _)| start.elapsed() < SYNC_TIMEOUT)
+    }
+
+    pub fn display(&self) -> &vt100::Screen {
+        if let Some((_, frame)) = &self.parser.callbacks().freeze {
+            if self.frozen() {
+                return frame;
+            }
+        }
+        self.screen()
+    }
+
+    /// Conservative revision of live grid contents, excluding viewport offset.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn process(&mut self, mut bytes: &[u8]) {
+        self.generation = self.generation.wrapping_add(1);
+        // vte 0.15 can consume the byte following a split scalar when the
+        // next scalar is also split. Deliver complete scalars at read edges.
+        if self.pending != 0 {
+            let width = utf8_width(self.utf8[0]);
+            while self.pending < width {
+                let Some((&byte, rest)) = bytes.split_first() else {
+                    return;
+                };
+                if byte & 0xc0 != 0x80 {
+                    break;
+                }
+                self.utf8[self.pending] = byte;
+                self.pending += 1;
+                bytes = rest;
+            }
+            if self.pending == width {
+                self.parser.process(&self.utf8[..width]);
+            } else {
+                self.parser.process("\u{fffd}".as_bytes());
+            }
+            self.pending = 0;
+        }
+        let mut end = bytes.len();
+        for (i, &byte) in bytes.iter().enumerate().rev().take(3) {
+            if byte & 0xc0 == 0x80 {
+                continue;
+            }
+            if utf8_width(byte) > bytes.len() - i {
+                self.pending = bytes.len() - i;
+                self.utf8[..self.pending].copy_from_slice(&bytes[i..]);
+                end = i;
+            }
+            break;
+        }
+        self.parser.process(&bytes[..end]);
     }
 
     pub fn screen(&self) -> &vt100::Screen {
@@ -61,12 +181,29 @@ impl Emulator {
     pub fn snapshot(&self) -> Vec<u8> {
         let switch = |on| if on { 'h' } else { 'l' };
         let mut bytes = format!(
-            "\x1b[?1049{}\x1b[?1007{}",
+            "\x1b[?47{}\x1b[?1007{}",
             switch(self.screen().alternate_screen()),
             switch(self.parser.callbacks().alternate_scroll),
         )
         .into_bytes();
+        if self.screen().alternate_screen() {
+            let mut primary = vt100::Parser::new(1, 1, 0);
+            *primary.screen_mut() = self.screen().clone();
+            // 47/1047 preserve the live primary cursor. 1049 restores
+            // the independently saved cursor and attributes on exit.
+            primary.process(b"\x1b[?47l");
+            let live = primary.screen().state_formatted();
+            primary.process(b"\x1b8");
+            let mut restored = b"\x1b[?47l".to_vec();
+            restored.extend(primary.screen().cursor_state_formatted());
+            restored.extend(primary.screen().attributes_formatted());
+            restored.extend_from_slice(b"\x1b7");
+            restored.extend(live);
+            restored.append(&mut bytes);
+            bytes = restored;
+        }
         bytes.extend(self.screen().state_formatted());
+        bytes.extend_from_slice(&self.utf8[..self.pending]);
         bytes
     }
 
@@ -103,7 +240,12 @@ impl Emulator {
     }
 
     pub fn set_size(&mut self, rows: u16, cols: u16) {
-        self.parser.screen_mut().set_size(rows, cols);
+        let (rows, cols) = (rows.max(1), cols.max(2));
+        if self.screen().size() != (rows, cols) {
+            self.generation = self.generation.wrapping_add(1);
+            self.parser.callbacks_mut().freeze = None;
+            self.parser.screen_mut().set_size(rows, cols);
+        }
     }
 
     pub fn scroll(&mut self, lines: isize) {

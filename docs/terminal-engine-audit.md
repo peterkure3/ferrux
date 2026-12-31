@@ -1,0 +1,7 @@
+# Terminal audit at d4f08f3
+
+Local performance/terminal-engine matches origin/main. Three unrelated untracked index/update files excluded. Windows CI builds both binaries and runs native contracts. Historical Text benchmarks and profile trials in performance/benchmarks.md predate the direct widget. Keep fat LTO and unwind for comparison.
+
+Workspace splits and agent_control requests reach Supervisor. ConPTY opens the pair and obtains reader/writer before spawning shell or explicit command in cwd. Slave closes on spawn. Reader drains even detached, advances vt100 and broadcasts shared chunks under the snapshot lock. Process inspection feeds detection separately. Daemon handles startup CPR. Pipe server subscribes and formats visible state atomically and repeats on lag. This protects complete updates but misses parser prefixes and the hidden primary grid. Exit retention is capped at 32. Client task cancellation leaves PTY running.
+
+PaneSession parses raw bytes again with configured history. Layout drives resize and cached sizes. Keyboard actions and local selection/wheel dispatch share viewport coordinates. Ordered input drains on detach. Single view has a separate event loop. Both paths coalesce dirty frames but rebuild every visible style under lock. No dim mapping, DECCKM-aware keyboard dispatch or 2026 presentation barrier. Test a direct cell fast path before paying for a second grid. Preserve raw wire format, shortcuts and clipboard isolation.

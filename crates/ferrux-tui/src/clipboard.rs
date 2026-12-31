@@ -145,20 +145,38 @@ pub use platform::{read_text, write_text};
 
 /// Match terminal paste semantics and child applications' bracketed-paste mode.
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let text: String = text
-        .chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect();
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let text = text.replace('\n', "\r");
+    let mut bytes = Vec::with_capacity(text.len().saturating_add(12));
     if bracketed {
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
-    } else {
-        text.into_bytes()
+        bytes.extend_from_slice(b"\x1b[200~");
     }
+    let start = bytes.len();
+    let mut cr = false;
+    for c in text.chars() {
+        match c {
+            '\n' if cr => {}
+            '\r' | '\n' => bytes.push(b'\r'),
+            '\t' => bytes.push(b'\t'),
+            c if !c.is_control() => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            _ => {}
+        }
+        cr = c == '\r';
+    }
+    if bytes.len() == start {
+        bytes.clear();
+    } else if bracketed {
+        bytes.extend_from_slice(b"\x1b[201~");
+    }
+    bytes
+}
+
+#[test]
+fn large_bracketed_paste() {
+    let data = "fn main() {}\r\n".repeat(90000);
+    let bytes = paste_bytes(&data, true);
+    assert_eq!(
+        bytes,
+        format!("\x1b[200~{}\x1b[201~", "fn main() {}\r".repeat(90000)).as_bytes()
+    );
 }
 
 #[cfg(test)]
