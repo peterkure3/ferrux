@@ -4,6 +4,199 @@ use ferrux_core::domain::workspace::{PaneId, SplitNode};
 use ferrux_core::layout::split_tree::Rect;
 use ratatui::{buffer::Buffer, layout::Position, style::Modifier};
 
+/// Match drag/release to the original application, even across split edges.
+#[derive(Default)]
+pub struct Capture {
+    owners: [Option<u64>; 3],
+}
+
+fn number(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+impl Capture {
+    pub fn route(
+        &mut self,
+        id: u64,
+        screen: &ferrux_term::vt100::Screen,
+        area: ratatui::layout::Rect,
+        mut event: MouseEvent,
+    ) -> Option<Vec<u8>> {
+        match event.kind {
+            MouseEventKind::Drag(b) | MouseEventKind::Up(b) => {
+                let owner = &mut self.owners[number(b) as usize];
+                if *owner != Some(id) || area.is_empty() {
+                    return None;
+                }
+                if matches!(event.kind, MouseEventKind::Up(_)) {
+                    *owner = None;
+                }
+                use ferrux_term::vt100::MouseProtocolEncoding as Encoding;
+                let max_offset = match screen.mouse_protocol_encoding() {
+                    Encoding::Default => 222,
+                    Encoding::Utf8 => 2014,
+                    Encoding::Sgr => u16::MAX,
+                };
+                event.column = event.column.clamp(
+                    area.x,
+                    (area.right() - 1).min(area.x.saturating_add(max_offset)),
+                );
+                event.row = event.row.clamp(
+                    area.y,
+                    (area.bottom() - 1).min(area.y.saturating_add(max_offset)),
+                );
+                event
+                    .modifiers
+                    .remove(crossterm::event::KeyModifiers::SHIFT);
+            }
+            MouseEventKind::Down(b) => {
+                if !area.contains((event.column, event.row).into()) {
+                    return None;
+                }
+                let bytes = report(screen, area, event);
+                self.owners[number(b) as usize] = bytes.as_ref().map(|_| id);
+                return bytes;
+            }
+            _ => {}
+        }
+        report(screen, area, event)
+    }
+}
+
+/// Shift reserves the local selection and clipboard gestures.
+pub fn report(
+    screen: &ferrux_term::vt100::Screen,
+    area: ratatui::layout::Rect,
+    event: MouseEvent,
+) -> Option<Vec<u8>> {
+    use crossterm::event::KeyModifiers;
+    use ferrux_term::vt100::{MouseProtocolEncoding as Encoding, MouseProtocolMode as Mode};
+    let mode = screen.mouse_protocol_mode();
+    if mode == Mode::None
+        || (screen.scrollback() != 0 && !matches!(event.kind, MouseEventKind::Up(_)))
+        || event.modifiers.contains(KeyModifiers::SHIFT)
+        || !area.contains((event.column, event.row).into())
+    {
+        return None;
+    }
+    let (button, motion, release) = match event.kind {
+        MouseEventKind::Down(b) => (number(b), false, false),
+        MouseEventKind::Up(b) if mode != Mode::Press => (number(b), false, true),
+        MouseEventKind::Drag(b) if matches!(mode, Mode::ButtonMotion | Mode::AnyMotion) => {
+            (number(b), true, false)
+        }
+        MouseEventKind::Moved if mode == Mode::AnyMotion => (3, true, false),
+        _ => return None,
+    };
+    let x = event.column - area.x + 1;
+    let y = event.row - area.y + 1;
+
+    let flags = 32 * u8::from(motion)
+        + 8 * u8::from(event.modifiers.contains(KeyModifiers::ALT))
+        + 16 * u8::from(event.modifiers.contains(KeyModifiers::CONTROL));
+    match screen.mouse_protocol_encoding() {
+        Encoding::Sgr => Some(
+            format!(
+                "\x1b[<{};{x};{y}{}",
+                button + flags,
+                if release { 'm' } else { 'M' }
+            )
+            .into_bytes(),
+        ),
+        Encoding::Utf8 if x <= 2015 && y <= 2015 => {
+            let mut result = b"\x1b[M".to_vec();
+            for code in [u16::from(flags + if release { 3 } else { button }), x, y] {
+                let c = char::from_u32(u32::from(code) + 32)?;
+                result.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            Some(result)
+        }
+        Encoding::Default if x <= 223 && y <= 223 => Some(vec![
+            27,
+            b'[',
+            b'M',
+            32 + flags + if release { 3 } else { button },
+            32 + x as u8,
+            32 + y as u8,
+        ]),
+        _ => None,
+    }
+}
+
+#[test]
+fn sgr_coordinates_and_override() {
+    let mut t = ferrux_term::Emulator::new(10, 20, 0);
+    t.process(b"\x1b[?1002;1006h");
+    let area = ratatui::layout::Rect::new(10, 3, 20, 10);
+    let mut event = MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: 11,
+        row: 3,
+        modifiers: crossterm::event::KeyModifiers::empty(),
+    };
+    assert_eq!(report(t.screen(), area, event).unwrap(), b"\x1b[<32;2;1M");
+    event.kind = MouseEventKind::Up(MouseButton::Left);
+    assert_eq!(report(t.screen(), area, event).unwrap(), b"\x1b[<0;2;1m");
+    event.modifiers = crossterm::event::KeyModifiers::SHIFT;
+    assert!(report(t.screen(), area, event).is_none());
+    event.modifiers = crossterm::event::KeyModifiers::empty();
+    event.column = 9;
+    assert!(report(t.screen(), area, event).is_none());
+}
+
+#[test]
+fn capture_crosses_edges() {
+    let mut t = ferrux_term::Emulator::new(5, 5, 0);
+    t.process(b"\x1b[?1003;1006h");
+    let rect = ratatui::layout::Rect::new(1, 1, 5, 5);
+    let mut capture = Capture::default();
+    let mut e = MouseEvent {
+        column: 2,
+        row: 2,
+        kind: MouseEventKind::Moved,
+        modifiers: crossterm::event::KeyModifiers::empty(),
+    };
+    assert_eq!(
+        capture.route(1, t.screen(), rect, e).unwrap(),
+        b"\x1b[<35;2;2M"
+    );
+    e.kind = MouseEventKind::Down(MouseButton::Left);
+    assert!(capture.route(1, t.screen(), rect, e).is_some());
+    e.kind = MouseEventKind::Up(MouseButton::Left);
+    e.column = 9;
+    assert!(capture.route(2, t.screen(), rect, e).is_none());
+    assert_eq!(
+        capture.route(1, t.screen(), rect, e).unwrap(),
+        b"\x1b[<0;5;2m"
+    );
+}
+
+#[test]
+fn release_after_scrolling_in_legacy_mode() {
+    let mut t = ferrux_term::Emulator::new(2, 300, 5);
+    t.process(b"\r\n\r\n\x1b[?1000h");
+    let mut capture = Capture::default();
+    let area = ratatui::layout::Rect::new(0, 0, 300, 2);
+    let mut e = MouseEvent {
+        column: 1,
+        row: 0,
+        kind: MouseEventKind::Down(MouseButton::Left),
+        modifiers: crossterm::event::KeyModifiers::empty(),
+    };
+    assert!(capture.route(1, t.screen(), area, e).is_some());
+    t.scroll(1);
+    e.kind = MouseEventKind::Up(MouseButton::Left);
+    e.column = 280;
+    assert_eq!(
+        capture.route(1, t.screen(), area, e).unwrap(),
+        [27, 91, 77, 35, 255, 33]
+    );
+}
+
 /// A selection is confined to the terminal viewport where the drag began.
 /// Coordinates refer to the currently displayed grid (including scrollback).
 #[derive(Clone, Copy, Debug)]

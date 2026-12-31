@@ -56,7 +56,19 @@ fn input_events() -> mpsc::Receiver<Event> {
             match event::read() {
                 Ok(Event::Key(key)) if key.kind == crossterm::event::KeyEventKind::Release => {}
                 // Hover and unused buttons must not fill the bounded queue.
-                Ok(Event::Mouse(mouse)) if !mouse::captures_event(mouse.kind) => {}
+                Ok(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved => {
+                    if tx.capacity() > 60 {
+                        let _ = tx.try_send(Event::Mouse(mouse));
+                    }
+                }
+                Ok(Event::Mouse(mouse))
+                    if !mouse::captures_event(mouse.kind)
+                        && !matches!(
+                            mouse.kind,
+                            MouseEventKind::Down(_)
+                                | MouseEventKind::Up(_)
+                                | MouseEventKind::Drag(_)
+                        ) => {}
                 Ok(event) => {
                     if tx.blocking_send(event).is_err() {
                         break;
@@ -87,10 +99,12 @@ async fn clipboard_click(
     let text = tokio::task::spawn_blocking(clipboard::read_text)
         .await
         .map_err(io::Error::other)??;
-    let mut emulator = emulator.lock().unwrap();
-    let bytes = clipboard::paste_bytes(&text, emulator.screen().bracketed_paste());
+    let bracketed = emulator.lock().unwrap().screen().bracketed_paste();
+    let bytes = tokio::task::spawn_blocking(move || clipboard::paste_bytes(&text, bracketed))
+        .await
+        .map_err(io::Error::other)?;
     if !bytes.is_empty() {
-        emulator.scroll(isize::MIN);
+        emulator.lock().unwrap().scroll(isize::MIN);
     }
     Ok(Some(bytes))
 }
@@ -102,6 +116,9 @@ async fn clipboard_click(
 /// This is the single-pane viewer (`ferrux view <id>`); [`run`] is the
 /// full multi-pane workspace.
 pub async fn view_pane(pane_id: u64) -> io::Result<()> {
+    let (cols, rows) = crossterm::terminal::size()?;
+    let (cols, rows) = (cols.max(2), rows.max(1));
+    let _ = daemon_client::resize_pane(pane_id, cols, rows).await;
     let mut client = connect_with_retry().await?;
     let _ = PIPE_NAME; // documents which pipe connect_with_retry targets
     write_message(&mut client, &Request::AttachPane { id: pane_id }).await?;
@@ -117,8 +134,7 @@ pub async fn view_pane(pane_id: u64) -> io::Result<()> {
         }
     }
 
-    let (cols, rows) = crossterm::terminal::size()?;
-    let emulator = std::sync::Arc::new(std::sync::Mutex::new(Emulator::new(
+    let emulator = std::sync::Arc::new(std::sync::Mutex::new(Emulator::for_display(
         rows,
         cols,
         pane_session::scrollback_lines(),
@@ -136,6 +152,7 @@ pub async fn view_pane(pane_id: u64) -> io::Result<()> {
 
     let (mut pipe_read, mut pipe_write) = tokio::io::split(client);
     let mut input_rx = input_events();
+    let mut capture = mouse::Capture::default();
 
     let theme = crate::ui::theme::Theme::detect();
     let mut selection: Option<mouse::TextSelection> = None;
@@ -149,7 +166,7 @@ pub async fn view_pane(pane_id: u64) -> io::Result<()> {
             // Release the emulator before Terminal::draw diffs and flushes
             // the frame to the host terminal.
             let emulator = emulator.lock().unwrap();
-            let screen = emulator.screen();
+            let screen = emulator.display();
             let cursor = (screen.scrollback() == 0)
                 .then(|| pane_view::cursor_position(screen))
                 .flatten();
@@ -201,8 +218,8 @@ pub async fn view_pane(pane_id: u64) -> io::Result<()> {
                     Some(Event::Resize(cols, rows)) => {
                         selection = None;
                         // An exited pane cannot be resized; its stream ends on its own.
-                        let _ = daemon_client::resize_pane(pane_id, cols.max(1), rows.max(1)).await;
-                        emulator.lock().unwrap().set_size(rows.max(1), cols.max(1));
+                        let _ = daemon_client::resize_pane(pane_id, cols.max(2), rows.max(1)).await;
+                        emulator.lock().unwrap().set_size(rows.max(1), cols.max(2));
                         dirty = true;
                     }
                     Some(Event::Key(key)) => {
@@ -210,8 +227,8 @@ pub async fn view_pane(pane_id: u64) -> io::Result<()> {
                         clipboard_notice = None;
                         dirty = true;
                         match keymap::translate(key, false) {
-                        Some(Action::Bytes(bytes)) => {
-                            emulator.lock().unwrap().scroll(isize::MIN);
+                        Some(Action::Bytes(mut bytes)) => {
+                            keymap::prepare_input(&mut emulator.lock().unwrap(), &mut bytes);
                             if pipe_write.write_all(&bytes).await.is_err() {
                                 break Ok(());
                             }
@@ -234,6 +251,9 @@ pub async fn view_pane(pane_id: u64) -> io::Result<()> {
                         dirty = true;
                     }
                     Some(Event::Mouse(event)) => {
+                        let report=capture.route(pane_id,emulator.lock().unwrap().screen(),terminal.size()?.into(),event);
+                        if let Some(bytes)=report {selection=None;pipe_write.write_all(&bytes).await?;continue;}
+                        if event.kind==MouseEventKind::Moved {continue;}
                         if event.kind == MouseEventKind::Down(MouseButton::Right) && terminal.size().map(ratatui::layout::Rect::from)?.contains((event.column,event.row).into()) {
                             match clipboard_click(selection, &emulator, event).await {
                                 Ok(bytes) => {
@@ -255,8 +275,8 @@ pub async fn view_pane(pane_id: u64) -> io::Result<()> {
                 }
             }
             _ = tokio::time::sleep_until(next_frame), if dirty => {
+                dirty = emulator.lock().unwrap().frozen();
                 draw_single(&mut terminal, &emulator, &selection, &clipboard_notice)?;
-                dirty = false;
                 next_frame = tokio::time::Instant::now() + std::time::Duration::from_millis(16);
             }
         }
@@ -303,10 +323,13 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
         .execute(EnableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut input_rx = input_events();
+    let mut capture = mouse::Capture::default();
     let mut dirty = true;
     let mut next_frame = tokio::time::Instant::now();
+    let mut inactive_frame = next_frame;
+    let mut background_pending = false;
     let mut pane_monitor = daemon_client::PaneMonitor::start();
-    let result: io::Result<()> = loop {
+    let result: io::Result<()> = 'events: loop {
         tokio::select! {
             event=input_rx.recv()=>{
                 let Some(event)=event else{break Ok(());};
@@ -320,6 +343,17 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                     }
                     Event::Mouse(event) if state.overlay.is_none()=>{
                         let shell=layout::shell(terminal_area,state.sidebar_visible);
+                        if !matches!(event.kind,MouseEventKind::ScrollUp|MouseEventKind::ScrollDown) {
+                            for pane in layout::panes(workspace.root.as_ref().unwrap(),main_area) {
+                                let Some(session)=sessions.get(&pane.pane) else {continue};
+                                let report=capture.route(pane.pane.0,session.emulator.lock().unwrap().screen(),layout::viewport(pane.rect),event);
+                                if let Some(bytes)=report {
+                                    if matches!(event.kind,MouseEventKind::Down(_)){focused=Some(pane.pane);state.sidebar_focus=false;state.prefix=false;state.selection=None;dirty=true;}
+                                    if session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(pane.pane));dirty=true;}
+                                    continue 'events;
+                                }
+                            }
+                        }
                         match event.kind {
                             MouseEventKind::Down(MouseButton::Left)=>{
                                 state.selection=None; dirty=true;
@@ -417,9 +451,9 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                         let action=keymap::translate(key,state.prefix);
                         state.prefix=matches!(action,Some(Action::EnterPrefix));
                         match action {
-                            Some(Action::Bytes(bytes))=>{
+                            Some(Action::Bytes(mut bytes))=>{
                                 if let Some((id,session))=focused.and_then(|id|sessions.get(&id).map(|session|(id,session))) {
-                                    session.emulator.lock().unwrap().scroll(isize::MIN);
+                                    keymap::prepare_input(&mut session.emulator.lock().unwrap(), &mut bytes);
                                     if session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(id));}
                                 }
                             }
@@ -472,7 +506,11 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
             // Keep one output notification pending until the next frame.
             // Draining while already dirty wakes this loop for every chunk
             // from every streaming pane without changing what gets drawn.
-            Some(())=redraw_rx.recv(),if !dirty=>dirty=true,
+            Some(id)=redraw_rx.recv(),if !dirty=>{
+                if focused==Some(PaneId(id)){dirty=true;}
+                else {background_pending=true;}
+            }
+            _=tokio::time::sleep_until(inactive_frame),if background_pending && !dirty=>dirty=true,
             Ok(())=git.receiver.changed()=>{state.git=git.receiver.borrow().clone();dirty=true;}
             Ok(())=pane_monitor.receiver.changed()=>{
                 use daemon_client::PaneSnapshot;
@@ -484,8 +522,12 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                 if state.statuses!=statuses || state.connection!=connection{state.statuses=statuses;state.connection=connection;dirty=true;}
             }
             _=tokio::time::sleep_until(next_frame),if dirty=>{
-                draw(&mut terminal,&workspace,&sessions,focused,&mut state)?;
-                dirty=false;next_frame=tokio::time::Instant::now()+std::time::Duration::from_millis(16);
+                background_pending=false;
+                let _=redraw_rx.try_recv();
+                inactive_frame=tokio::time::Instant::now()+std::time::Duration::from_millis(80);
+                dirty=sessions.values().any(|s|s.emulator.lock().unwrap().frozen());
+                draw(&mut terminal,&workspace,&mut sessions,focused,&mut state)?;
+                next_frame=tokio::time::Instant::now()+std::time::Duration::from_millis(16);
             }
         }
     };
@@ -622,7 +664,7 @@ async fn sync_layout(
     main_area: CoreRect,
     sessions: &mut HashMap<PaneId, PaneSession>,
     last_sizes: &mut HashMap<PaneId, (u16, u16)>,
-    redraw_tx: mpsc::Sender<()>,
+    redraw_tx: mpsc::Sender<u64>,
 ) -> Option<String> {
     let mut notice = None;
     for pane_rect in crate::ui::layout::panes(root, main_area) {
@@ -642,6 +684,7 @@ async fn sync_layout(
                 last_sizes.insert(pane_rect.pane, inner);
             }
         } else {
+            let _ = daemon_client::resize_pane(pane_rect.pane.0, inner.0, inner.1).await;
             let session =
                 match pane_session::attach(pane_rect.pane.0, inner.0, inner.1, redraw_tx.clone())
                     .await
@@ -655,7 +698,6 @@ async fn sync_layout(
                         continue;
                     }
                 };
-            let _ = daemon_client::resize_pane(pane_rect.pane.0, inner.0, inner.1).await;
             sessions.insert(pane_rect.pane, session);
             last_sizes.insert(pane_rect.pane, inner);
         }
@@ -673,7 +715,7 @@ async fn do_split(
     sessions: &mut HashMap<PaneId, PaneSession>,
     last_sizes: &mut HashMap<PaneId, (u16, u16)>,
     focused: &mut Option<PaneId>,
-    redraw_tx: mpsc::Sender<()>,
+    redraw_tx: mpsc::Sender<u64>,
     cwd: Option<String>,
 ) -> io::Result<Option<String>> {
     let Some(target) = *focused else {
@@ -716,7 +758,7 @@ async fn do_close(
     sessions: &mut HashMap<PaneId, PaneSession>,
     last_sizes: &mut HashMap<PaneId, (u16, u16)>,
     focused: &mut Option<PaneId>,
-    redraw_tx: mpsc::Sender<()>,
+    redraw_tx: mpsc::Sender<u64>,
 ) -> io::Result<bool> {
     let Some(target) = *focused else {
         return Ok(false);
@@ -837,15 +879,15 @@ fn focus_previous(workspace: &Workspace, focused: &mut Option<PaneId>) {
 fn draw(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     workspace: &Workspace,
-    sessions: &HashMap<PaneId, PaneSession>,
+    sessions: &mut HashMap<PaneId, PaneSession>,
     focused: Option<PaneId>,
     state: &mut crate::ui::UiState,
 ) -> io::Result<()> {
     terminal.draw(|frame| {
         crate::ui::render(frame, workspace, focused, state, |frame, pane, theme| {
-            if let Some(session) = sessions.get(&pane.pane) {
+            if let Some(session) = sessions.get_mut(&pane.pane) {
                 let emulator = session.emulator.lock().unwrap();
-                let screen = emulator.screen();
+                let screen = emulator.display();
                 let shell = workspace.shell_for(pane.pane).unwrap_or(DEFAULT_SHELL);
                 let title = format!(
                     " {} {}{} ",
@@ -858,7 +900,14 @@ fn draw(
                     crate::ui::shell_label(shell)
                 );
                 let selected = focused == Some(pane.pane);
-                pane_view::draw_panel(frame, pane.rect, screen, &title, selected, theme);
+                pane_view::draw_chrome(frame, pane.rect, &title, selected, theme);
+                session.cache.render(
+                    &emulator,
+                    screen,
+                    theme,
+                    crate::ui::layout::viewport(pane.rect),
+                    frame.buffer_mut(),
+                );
                 if selected && screen.scrollback() == 0 {
                     if let Some((col, row)) = pane_view::cursor_position(screen) {
                         let inner = crate::ui::layout::viewport(pane.rect);

@@ -13,10 +13,13 @@ fn color_to_ratatui(color: vt100::Color) -> Color {
     }
 }
 
-fn cell_style(cell: &vt100::Cell) -> Style {
+fn modifiers(cell: &vt100::Cell) -> Modifier {
     let mut modifiers = Modifier::empty();
     if cell.bold() {
         modifiers |= Modifier::BOLD;
+    }
+    if cell.dim() {
+        modifiers |= Modifier::DIM;
     }
     if cell.italic() {
         modifiers |= Modifier::ITALIC;
@@ -28,10 +31,14 @@ fn cell_style(cell: &vt100::Cell) -> Style {
         modifiers |= Modifier::REVERSED;
     }
 
+    modifiers
+}
+
+fn cell_style(cell: &vt100::Cell) -> Style {
     Style::default()
         .fg(color_to_ratatui(cell.fgcolor()))
         .bg(color_to_ratatui(cell.bgcolor()))
-        .add_modifier(modifiers)
+        .add_modifier(modifiers(cell))
 }
 
 /// Renders a `vt100::Screen` grid as a ratatui `Text`, one `Line` per row
@@ -102,11 +109,16 @@ impl<'a> TerminalScreen<'a> {
 impl Widget for TerminalScreen<'_> {
     fn render(self, area: ratatui::layout::Rect, buffer: &mut ratatui::buffer::Buffer) {
         let visible = area.intersection(buffer.area);
+        if visible.is_empty() {
+            return;
+        }
         for y in visible.top()..visible.bottom() {
-            for x in visible.left()..visible.right() {
-                let target = &mut buffer[(x, y)];
+            let start = buffer.index_of(visible.left(), y);
+            let row = &mut buffer.content[start..start + usize::from(visible.width)];
+            for (x, target) in (visible.left()..visible.right()).zip(row) {
                 target.reset();
-                target.set_style(self.theme.base());
+                target.fg = self.theme.text;
+                target.bg = self.theme.background;
                 let Some(cell) = self.screen.cell(y - area.y, x - area.x) else {
                     continue;
                 };
@@ -114,21 +126,75 @@ impl Widget for TerminalScreen<'_> {
                 if cell.is_wide_continuation() || (cell.is_wide() && x + 1 >= visible.right()) {
                     continue;
                 }
-                let mut style = cell_style(cell);
-                if style.fg == Some(Color::Reset) {
-                    style.fg = Some(self.theme.text);
+                if cell.fgcolor() != vt100::Color::Default {
+                    target.fg = color_to_ratatui(cell.fgcolor());
                 }
-                if style.bg == Some(Color::Reset) {
-                    style.bg = Some(self.theme.background);
+                if cell.bgcolor() != vt100::Color::Default {
+                    target.bg = color_to_ratatui(cell.bgcolor());
                 }
-                target
-                    .set_symbol(if cell.contents().is_empty() {
-                        " "
-                    } else {
-                        cell.contents()
-                    })
-                    .set_style(style);
+                target.modifier = modifiers(cell);
+                if !cell.contents().is_empty() {
+                    target.set_symbol(cell.contents());
+                }
             }
+        }
+    }
+}
+
+/// Owned by exactly one attachment. Only allocate after seeing an unchanged
+/// revision twice. Continuously streaming panes stay on the direct path.
+#[derive(Default)]
+pub struct PaneCache {
+    key: Option<(u64, usize, Color, Color, ratatui::layout::Rect)>,
+    pixels: Option<ratatui::buffer::Buffer>,
+    valid: bool,
+}
+
+impl PaneCache {
+    pub fn render(
+        &mut self,
+        term: &ferrux_term::Emulator,
+        screen: &vt100::Screen,
+        theme: Theme,
+        area: ratatui::layout::Rect,
+        buffer: &mut ratatui::buffer::Buffer,
+    ) {
+        let widget = TerminalScreen::new(screen, theme);
+        let key = (
+            term.generation(),
+            screen.scrollback(),
+            theme.text,
+            theme.background,
+            area,
+        );
+        if !std::ptr::eq(screen, term.screen())
+            || area.is_empty()
+            || area.intersection(buffer.area) != area
+        {
+            self.key = None;
+            self.valid = false;
+            widget.render(area, buffer);
+            return;
+        }
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.valid = false;
+            widget.render(area, buffer);
+            return;
+        }
+        let pixels = self
+            .pixels
+            .get_or_insert_with(|| ratatui::buffer::Buffer::empty(area));
+        if !self.valid {
+            pixels.resize(area);
+            widget.render(area, pixels);
+            self.valid = true;
+        }
+        for (y, row) in
+            (area.top()..area.bottom()).zip(pixels.content.chunks_exact(area.width as usize))
+        {
+            let start = buffer.index_of(area.x, y);
+            buffer.content[start..start + row.len()].clone_from_slice(row);
         }
     }
 }
@@ -141,8 +207,18 @@ pub fn draw_panel(
     focused: bool,
     theme: Theme,
 ) {
+    draw_chrome(frame, outer, title, focused, theme);
+    frame.render_widget(TerminalScreen::new(screen, theme), layout::viewport(outer));
+}
+
+pub fn draw_chrome(
+    frame: &mut ratatui::Frame<'_>,
+    outer: ferrux_core::layout::split_tree::Rect,
+    title: &str,
+    focused: bool,
+    theme: Theme,
+) {
     let area = layout::rect(outer);
-    let inner = layout::viewport(outer);
     frame.render_widget(
         Block::default()
             .style(theme.base())
@@ -150,7 +226,7 @@ pub fn draw_panel(
             .border_style(Style::default().fg(if focused { theme.focus } else { theme.muted })),
         area,
     );
-    frame.render_widget(TerminalScreen::new(screen, theme), inner);
+
     if area.width > 2 && area.height > 0 {
         let header = ratatui::layout::Rect::new(area.x + 1, area.y, area.width - 2, 1);
         let style = Style::default().fg(theme.text).bg(if focused {
@@ -232,6 +308,42 @@ mod tests {
     use super::*;
     use ferrux_term::Emulator;
     use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
+
+    #[test]
+    fn cached_frames_match_direct_redraw() {
+        use crate::ui::theme::{ColorMode, FerruxDark};
+        let mut term = Emulator::for_display(4, 8, 20);
+        let mut cache = PaneCache::default();
+        for output in [
+            "abc\r\n1\r\n2\r\n3\r\n4",
+            "\x1b[2;44m\u{754c}e\u{301}",
+            "\x1b[?2026hpartial",
+            "\x1b[?2026l",
+            "\x1b[?1049hmenu",
+            "\x1b[?1049l",
+        ] {
+            term.process(output.as_bytes());
+            for offset in [1, -1] {
+                term.scroll(offset);
+                for (width, mode) in [
+                    (8, ColorMode::Rgb),
+                    (6, ColorMode::Mono),
+                    (6, ColorMode::Indexed),
+                ] {
+                    let theme = FerruxDark::theme(mode);
+                    let area = Rect::new(3, 2, width, 4);
+                    let mut reference = Buffer::empty(Rect::new(0, 0, 14, 8));
+                    let screen = term.display();
+                    TerminalScreen::new(screen, theme).render(area, &mut reference);
+                    for _ in 0..3 {
+                        let mut actual = Buffer::empty(reference.area);
+                        cache.render(&term, screen, theme, area, &mut actual);
+                        assert_eq!(actual, reference);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn direct_grid_matches_text_renderer_for_colors_unicode_and_clipping() {

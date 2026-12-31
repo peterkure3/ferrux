@@ -24,6 +24,7 @@ pub(crate) fn scrollback_lines() -> usize {
 /// A live attach to one daemon-owned pane: an emulator kept in sync with
 /// its output, and a channel to send it input.
 pub struct PaneSession {
+    pub(crate) cache: crate::widgets::pane_view::PaneCache,
     pub emulator: Arc<Mutex<Emulator>>,
     pub write_tx: mpsc::Sender<Vec<u8>>,
     read_task: tokio::task::JoinHandle<()>,
@@ -65,7 +66,7 @@ pub async fn attach(
     pane_id: u64,
     cols: u16,
     rows: u16,
-    redraw_tx: mpsc::Sender<()>,
+    redraw_tx: mpsc::Sender<u64>,
 ) -> io::Result<PaneSession> {
     let mut client = connect_with_retry().await?;
     write_message(&mut client, &Request::AttachPane { id: pane_id }).await?;
@@ -75,7 +76,11 @@ pub async fn attach(
         other => return Err(io::Error::other(format!("unexpected response: {other:?}"))),
     }
 
-    let emulator = Arc::new(Mutex::new(Emulator::new(rows, cols, scrollback_lines())));
+    let emulator = Arc::new(Mutex::new(Emulator::for_display(
+        rows,
+        cols,
+        scrollback_lines(),
+    )));
     let (mut read_half, mut write_half) = tokio::io::split(client);
 
     let emulator_for_task = emulator.clone();
@@ -88,7 +93,7 @@ pub async fn attach(
                     emulator_for_task.lock().unwrap().process(&buf[..n]);
                     // One pending notification represents all output since
                     // the last draw; never queue a frame for every chunk.
-                    let _ = redraw_tx.try_send(());
+                    let _ = redraw_tx.try_send(pane_id);
                 }
             }
         }
@@ -103,6 +108,7 @@ pub async fn attach(
     });
 
     Ok(PaneSession {
+        cache: Default::default(),
         emulator,
         write_tx,
         read_task,
@@ -122,6 +128,7 @@ mod tests {
         let write = write_task.abort_handle();
         let (write_tx, _rx) = mpsc::channel(64);
         let session = PaneSession {
+            cache: Default::default(),
             emulator: Arc::new(Mutex::new(Emulator::new(24, 80, 0))),
             write_tx,
             read_task,
@@ -146,6 +153,7 @@ mod tests {
             Ok(())
         });
         let session = PaneSession {
+            cache: Default::default(),
             emulator: Arc::new(Mutex::new(Emulator::new(24, 80, 0))),
             write_tx,
             read_task: tokio::spawn(std::future::pending::<()>()),

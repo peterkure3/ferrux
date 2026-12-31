@@ -15,6 +15,21 @@ use ferrux_pty::{ConPtyBackend, PtyHandle};
 use ferrux_term::Emulator;
 
 const OUTPUT_CHANNEL_CAPACITY: usize = 1024;
+fn validate_size(cols: u16, rows: u16) -> io::Result<()> {
+    if cols == 0
+        || rows == 0
+        || cols > 4096
+        || rows > 4096
+        || u32::from(cols) * u32::from(rows) > 1_048_576
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid terminal dimensions",
+        ));
+    }
+    Ok(())
+}
+
 const SCROLLBACK_LINES: usize = 1000;
 const AGENT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Exited panes stay available for capture and exit codes, but only this many.
@@ -160,6 +175,7 @@ impl Supervisor {
         cwd: Option<String>,
         name: Option<String>,
     ) -> io::Result<u64> {
+        validate_size(cols, rows)?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let reference = format!("{}/{id}/1", self.instance_id);
         let handle = self.backend.spawn_with_options(
@@ -242,12 +258,18 @@ impl Supervisor {
     }
 
     pub fn resize(&self, id: u64, cols: u16, rows: u16) -> io::Result<()> {
+        validate_size(cols, rows)?;
         let entry = self.panes.lock().unwrap().get(&id).cloned();
         match entry {
             Some(entry) => {
+                // Serialize resize requests for this pane without holding the screen lock over ConPTY.
+                let mut dimensions = entry.current_size.lock().unwrap();
+                if *dimensions == (cols, rows) {
+                    return Ok(());
+                }
                 self.backend.resize(&entry.handle, PtySize { cols, rows })?;
                 entry.emulator.lock().unwrap().set_size(rows, cols);
-                *entry.current_size.lock().unwrap() = (cols, rows);
+                *dimensions = (cols, rows);
                 Ok(())
             }
             None => Err(io::Error::new(io::ErrorKind::NotFound, "pane not found")),

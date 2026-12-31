@@ -218,3 +218,16 @@ See the [performance audit](docs/performance/audit.md),
 [storage measurements](docs/performance/storage-audit.md),
 [benchmarks](docs/performance/benchmarks.md), and
 [implementation report](docs/performance/final-report.md) for results and limits.
+
+## Terminal fidelity and performance
+
+Ferrux renders the child terminal grid directly, including indexed and RGB color, dim text, wide glyphs and alternate screens. Stable panes reuse a viewport cache. The client coalesces background output and limits synchronized updates to 150 ms. Shift overrides application mouse reporting for local selection. Right-click uses the existing clipboard action. The child controls bracketed paste.
+
+Set FERRUX_SCROLLBACK_LINES or scrollback_lines to tune client history. Reattaching restores the visible grids. Use pane capture for retained daemon text. If the viewport is blank, enlarge it past the borders and attach with a single client to rule out competing sizes. Try a matching Unicode font when emoji widths differ. Enhanced Enter combinations and some private modes remain host dependent.
+
+Run `cargo test --workspace` for replay and regression checks. Run `cargo run --release -p ferrux-tui --example grid -- --soak` for CSV measurements. At 160x50, an unchanged pane took 158 us at P95 versus 586 us for direct reconstruction in one local run. Active spinner redraws missed the improvement target.
+
+- [Compatibility matrix and replay](docs/terminal-compatibility.md)
+- [Audit](docs/terminal-engine-audit.md), [rendering and IPC](docs/architecture/terminal-rendering.md) and [engine decision](docs/architecture/terminal-engine-decision.md)
+- [Measurements, memory costs and remaining work](docs/performance/baseline.md)
+- [Windows and agent validation](docs/testing/windows-validation.md)

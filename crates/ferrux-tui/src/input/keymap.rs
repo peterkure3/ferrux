@@ -87,6 +87,29 @@ pub fn translate(event: KeyEvent, awaiting_prefix: bool) -> Option<Action> {
     encode(event).map(Action::Bytes)
 }
 
+/// After workspace shortcuts have been resolved, apply DECCKM only to
+/// unmodified cursor keys. Modified keys always use CSI.
+pub fn prepare_input(term: &mut ferrux_term::Emulator, bytes: &mut [u8]) {
+    term.scroll(isize::MIN);
+    if term.screen().application_cursor() && matches!(bytes, [27, b'[', b'A'..=b'D' | b'H' | b'F'])
+    {
+        bytes[1] = b'O';
+    }
+}
+
+#[test]
+fn application_cursor_preserves_modified_keys() {
+    let mut term = ferrux_term::Emulator::new(3, 8, 0);
+    term.process(b"\x1b[?1h");
+    for (mut bytes, want) in [
+        (b"\x1b[A".to_vec(), &b"\x1bOA"[..]),
+        (b"\x1b[1;5A".to_vec(), b"\x1b[1;5A"),
+    ] {
+        prepare_input(&mut term, &mut bytes);
+        assert_eq!(bytes, want);
+    }
+}
+
 /// xterm byte sequences for a key and its modifiers.
 fn encode(event: KeyEvent) -> Option<Vec<u8>> {
     let control = event.modifiers.contains(KeyModifiers::CONTROL);
