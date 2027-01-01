@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-ferrux-core = { version = "0.1.0", path = "../ferrux-core" }
+ferrux-core = { version = "0.2.0", path = "../ferrux-core" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
