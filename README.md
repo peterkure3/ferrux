@@ -12,7 +12,7 @@ structured CLI, pane automation, compatibility, and validation work.
 
 **The one-line installer downloads the latest published GitHub release, not the
 latest code on `main`.** Releases can lag behind the code in this repository.
-To get the recent performance improvements, command labels, and updater changes,
+To get changes made since the latest release,
 build from `main` using the instructions below.
 
 ### Latest code from main
