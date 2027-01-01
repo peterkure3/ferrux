@@ -1,4 +1,5 @@
-# Ferrux settings. Copy to %USERPROFILE%\.ferrux\config.toml and edit.
+# Ferrux settings, read from %USERPROFILE%\.ferrux\config.toml.
+# Change them with "ferrux config set KEY VALUE" or edit that file.
 # Every entry is optional; these are the defaults.
 
 # Shell for new panes when --shell is not given, such as "pwsh.exe" or "cmd.exe".
@@ -7,6 +8,13 @@ shell = "powershell.exe"
 # History lines kept per pane in the UI (0 disables, maximum 100000).
 # FERRUX_SCROLLBACK_LINES takes precedence.
 scrollback_lines = 10000
+
+# Interface colors: "auto", "rgb", "256" or "mono".
+# FERRUX_COLOR_MODE takes precedence.
+color_mode = "auto"
+
+# Show the sidebar when a workspace opens. Ctrl+B then b toggles it.
+sidebar = true
 
 # Stop a pane when its process tree uses more memory than this.
 # 0 turns the limit off. Read when the daemon starts.

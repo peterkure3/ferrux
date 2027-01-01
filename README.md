@@ -98,9 +98,35 @@ JSON schemas, exit codes, compatibility, and current limitations.
 
 ### Settings
 
-Copy [config/default.toml](config/default.toml) to
-`%USERPROFILE%\.ferrux\config.toml` to choose the default shell, history length
-and an optional per-pane memory limit. The memory limit is off by default.
+```powershell
+ferrux config                      # show settings and the shells found here
+ferrux config set shell pwsh.exe   # shell for new panes and splits
+ferrux config unset shell          # back to the default
+```
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `shell` | Program for new panes and splits, without arguments | `powershell.exe` |
+| `scrollback_lines` | History lines per pane, up to 100000 | `10000` |
+| `color_mode` | `auto`, `rgb`, `256` or `mono` | `auto` |
+| `sidebar` | Show the sidebar when a workspace opens | `true` |
+| `memory_limit_mb` | Stop a pane above this memory use; 0 is off | `0` |
+
+Reopen a workspace to apply changes. Panes saved in a layout keep their own
+shell. The settings live in `%USERPROFILE%\.ferrux\config.toml`, which you can
+also edit by hand; see [config/default.toml](config/default.toml).
+
+### Do my shells keep running?
+
+Yes. `Ctrl+Q`, or closing the terminal window, only closes the interface. The
+background daemon keeps every shell until you close its pane (`Ctrl+B` then `x`),
+the shell exits, or you run `ferrux daemon stop --yes`. Reopening the same
+workspace returns to the same shells.
+
+Panes are numbered from 1 within each workspace. The `#` number in the sidebar is
+the ID that `ferrux view` and `ferrux kill-pane` take; it is shared by all
+workspaces, so it keeps counting up. `running elsewhere` counts shells that are
+alive but not in this workspace; list them with `ferrux ls`.
 
 ### Project panes
 
@@ -144,7 +170,7 @@ by the child application. No extra Enter key is added.
 
 The Ratatui interface uses charcoal, forest green, cream and amber, with shared
 pane borders and a responsive sidebar. `Ctrl+B` then `?` opens help, `,` shows
-theme settings, `b` toggles the sidebar, `Tab` enters keyboard session navigation,
+the current settings, `b` toggles the sidebar, `Tab` enters keyboard session navigation,
 and `w` selects a saved workspace layout. In session navigation use arrows and
 Enter/Esc; `j`/`k` after the prefix also change focus. The mouse wheel scrolls the
 hovered terminal or session list. Applications requesting mouse reporting or

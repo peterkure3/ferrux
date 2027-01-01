@@ -38,6 +38,52 @@ fn fragmented_streams() {
         }
     }
 }
+fn history(e: &Emulator) -> Vec<String> {
+    e.capture(Some(1000)).0.lines().map(str::to_owned).collect()
+}
+#[test]
+fn a_shorter_screen_keeps_the_newest_lines_and_the_rest_as_history() {
+    let mut e = Emulator::new(6, 20, 100);
+    e.process(b"a\r\nb\r\nc\r\nd\r\ne\r\nprompt");
+    e.set_size(3, 20);
+    assert_eq!(e.screen().contents(), "d\ne\nprompt");
+    assert_eq!(e.screen().cursor_position(), (2, 6));
+    assert_eq!(history(&e), ["a", "b", "c", "d", "e", "prompt"]);
+    // Blank rows below the cursor are given up first.
+    let mut e = Emulator::new(6, 20, 100);
+    e.process(b"a\r\nprompt");
+    e.set_size(3, 20);
+    assert_eq!(e.screen().contents(), "a\nprompt");
+}
+#[test]
+fn attaching_restores_history_once_on_both_screens() {
+    for count in [1, 4, 5, 6, 30] {
+        let mut e = Emulator::new(5, 20, 12);
+        for i in 0..count {
+            e.process(format!("\x1b[31mline{i}\x1b[0m   x\r\n").as_bytes());
+        }
+        e.process("wide 界界界界界界界界界".as_bytes());
+        for menu in [false, true] {
+            if menu {
+                e.process(b"\x1b[?1049hmenu");
+            }
+            let mut client = replay(&e.snapshot_with_history(), 7);
+            assert_eq!(client.screen().contents(), e.screen().contents());
+            if menu {
+                client.process(b"\x1b[?1049l");
+                e.process(b"\x1b[?1049l");
+            }
+            assert_eq!(history(&client), history(&e), "{count} lines, menu {menu}");
+            client.scroll(isize::MAX);
+            if client.screen().scrollback() > 0 {
+                assert_eq!(
+                    client.screen().cell(0, 0).unwrap().fgcolor(),
+                    ferrux_term::vt100::Color::Idx(1)
+                );
+            }
+        }
+    }
+}
 #[test]
 fn private_modes() {
     let mut e = replay(b"A\x1b[?1048hB\x1b[?1048lC\x1b[?1047hmenu\x1b[?1047l", 1);

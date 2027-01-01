@@ -64,6 +64,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: Daemon,
     },
+    /// Show or change settings. Example: ferrux config set shell pwsh.exe
+    Config {
+        #[command(subcommand)]
+        command: Option<Config>,
+    },
     /// Approve this folder's ferrux.json so the daemon may launch its panes.
     Trust,
     /// Check sibling binaries, endpoint and protocol without starting processes.
@@ -210,6 +215,24 @@ pub enum Workspace {
     List,
     /// Open/resume a layout in the TUI. Example: ferrux workspace open default
     Open(Open),
+}
+
+#[derive(Subcommand)]
+pub enum Config {
+    /// Show every setting, the file it comes from and the shells found here.
+    Show,
+    /// Change one setting. Example: ferrux config set shell pwsh.exe
+    Set {
+        #[arg(value_parser = ferrux_config::KEYS)]
+        key: String,
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+    /// Return one setting to its default. Example: ferrux config unset shell
+    Unset {
+        #[arg(value_parser = ferrux_config::KEYS)]
+        key: String,
+    },
 }
 
 #[derive(Subcommand)]

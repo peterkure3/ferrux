@@ -57,7 +57,11 @@ impl FerruxDark {
 
 impl Theme {
     pub fn detect() -> Self {
-        let mode = match std::env::var("FERRUX_COLOR_MODE").as_deref() {
+        // The environment wins over the settings file.
+        let choice = std::env::var("FERRUX_COLOR_MODE").or_else(|_| {
+            ferrux_config::Config::load().map(|config| config.color_mode.as_str().to_owned())
+        });
+        let mode = match choice.as_deref() {
             Ok("mono") => ColorMode::Mono,
             Ok("256") => ColorMode::Indexed,
             Ok("rgb") => ColorMode::Rgb,

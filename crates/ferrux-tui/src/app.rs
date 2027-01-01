@@ -296,7 +296,10 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
     let cwd = Some(directory.to_string_lossy().into_owned());
     let store = TomlSessionStore::new()?;
     let mut workspace = restore_workspace(&store, name, &default_shell, cwd.clone()).await?;
-    let mut state = UiState::default();
+    let mut state = UiState {
+        sidebar_visible: ferrux_config::Config::load().unwrap_or_default().sidebar,
+        ..UiState::default()
+    };
     let mut git = crate::metadata::GitMonitor::start(directory);
     let (cols, rows) = crossterm::terminal::size()?;
     let mut terminal_area = ratatui::layout::Rect::new(0, 0, cols, rows);
@@ -349,7 +352,7 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                                 let report=capture.route(pane.pane.0,session.emulator.lock().unwrap().screen(),layout::viewport(pane.rect),event);
                                 if let Some(bytes)=report {
                                     if matches!(event.kind,MouseEventKind::Down(_)){focused=Some(pane.pane);state.sidebar_focus=false;state.prefix=false;state.selection=None;dirty=true;}
-                                    if session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(pane.pane));dirty=true;}
+                                    if session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(&workspace,pane.pane));dirty=true;}
                                     continue 'events;
                                 }
                             }
@@ -383,7 +386,7 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                                                 state.notice=Some(if bytes.is_some(){"Pasted from clipboard"}else{"Copied to clipboard"}.into());
                                                 if let Some(bytes)=bytes {
                                                     focused=Some(pane.pane);state.sidebar_focus=false;state.prefix=false;state.follow_focus=true;
-                                                    if !bytes.is_empty() && session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(pane.pane));}
+                                                    if !bytes.is_empty() && session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(&workspace,pane.pane));}
                                                 }
                                             }
                                             Err(error)=>state.notice=Some(format!("Clipboard: {error}")),
@@ -403,7 +406,7 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                                     let click=crossterm::event::MouseEvent{kind:MouseEventKind::Down(MouseButton::Left),..event};
                                     if mouse::focus_clicked_pane(click,workspace.root.as_ref().unwrap(),main_area,&mut target) {
                                         if let Some(pane)=layout::panes(workspace.root.as_ref().unwrap(),main_area).into_iter().find(|pane|Some(pane.pane)==target) {
-                                            if let Some(session)=sessions.get(&pane.pane) {if !scroll_wheel(session,event,layout::viewport(pane.rect)).await {state.notice=Some(pane_closed(pane.pane));}dirty=true;}
+                                            if let Some(session)=sessions.get(&pane.pane) {if !scroll_wheel(session,event,layout::viewport(pane.rect)).await {state.notice=Some(pane_closed(&workspace,pane.pane));}dirty=true;}
                                         }
                                     }
                                 }
@@ -454,13 +457,13 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
                             Some(Action::Bytes(mut bytes))=>{
                                 if let Some((id,session))=focused.and_then(|id|sessions.get(&id).map(|session|(id,session))) {
                                     keymap::prepare_input(&mut session.emulator.lock().unwrap(), &mut bytes);
-                                    if session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(id));}
+                                    if session.write_tx.send(bytes).await.is_err(){state.notice=Some(pane_closed(&workspace,id));}
                                 }
                             }
                             Some(Action::Detach)=>break Ok(()),
                             Some(Action::SplitVertical)|Some(Action::SplitHorizontal)=>{
                                 let direction=if matches!(action,Some(Action::SplitVertical)){SplitDirection::Vertical}else{SplitDirection::Horizontal};
-                                match do_split(&mut workspace,direction,main_area,&mut sessions,&mut last_sizes,&mut focused,redraw_tx.clone(),cwd.clone()).await {
+                                match do_split(&mut workspace,direction,main_area,&mut sessions,&mut last_sizes,&mut focused,redraw_tx.clone(),&default_shell,cwd.clone()).await {
                                     Ok(notice)=>{state.notice=notice;remember_live(&store,&workspace).await;}
                                     Err(error)=>state.notice=Some(format!("Split: {error}")),
                                 }
@@ -544,8 +547,11 @@ pub async fn run(name: String, default_shell: String) -> io::Result<()> {
     result
 }
 
-fn pane_closed(id: PaneId) -> String {
-    format!("Pane {} has exited; Ctrl B then x closes it", id.0)
+fn pane_closed(workspace: &Workspace, id: PaneId) -> String {
+    format!(
+        "Pane {} has exited; Ctrl B then x closes it",
+        crate::ui::pane_number(workspace, id)
+    )
 }
 
 /// Records which panes are in use so the next `open` can return to them.
@@ -673,6 +679,8 @@ async fn sync_layout(
         };
         if let Some(session) = sessions.get(&pane_rect.pane) {
             if last_sizes.get(&pane_rect.pane) != Some(&inner) {
+                // Before the request, so ConPTY's repaint meets the new size.
+                session.emulator.lock().unwrap().set_size(inner.1, inner.0);
                 if let Err(error) =
                     daemon_client::resize_pane(pane_rect.pane.0, inner.0, inner.1).await
                 {
@@ -680,7 +688,6 @@ async fn sync_layout(
                         return Some(format!("Daemon: {error}"));
                     }
                 }
-                session.emulator.lock().unwrap().set_size(inner.1, inner.0);
                 last_sizes.insert(pane_rect.pane, inner);
             }
         } else {
@@ -716,6 +723,7 @@ async fn do_split(
     last_sizes: &mut HashMap<PaneId, (u16, u16)>,
     focused: &mut Option<PaneId>,
     redraw_tx: mpsc::Sender<u64>,
+    shell: &str,
     cwd: Option<String>,
 ) -> io::Result<Option<String>> {
     let Some(target) = *focused else {
@@ -724,11 +732,7 @@ async fn do_split(
     let Some(root) = workspace.root.clone() else {
         return Ok(None);
     };
-    let shell = workspace
-        .shell_for(target)
-        .unwrap_or(DEFAULT_SHELL)
-        .to_string();
-    let new_daemon_id = daemon_client::spawn_pane(&shell, 80, 24, cwd).await?;
+    let new_daemon_id = daemon_client::spawn_pane(shell, 80, 24, cwd).await?;
     let new_id = PaneId(new_daemon_id);
 
     let Some(new_root) = split_tree::split_leaf(&root, target, new_id, direction, 50) else {
@@ -737,7 +741,10 @@ async fn do_split(
     };
 
     workspace.root = Some(new_root);
-    workspace.panes.push(PaneRecord { id: new_id, shell });
+    workspace.panes.push(PaneRecord {
+        id: new_id,
+        shell: shell.to_owned(),
+    });
     let notice = sync_layout(
         workspace.root.as_ref().unwrap(),
         main_area,
@@ -891,7 +898,7 @@ fn draw(
                 let shell = workspace.shell_for(pane.pane).unwrap_or(DEFAULT_SHELL);
                 let title = format!(
                     " {} {}{} ",
-                    pane.pane.0,
+                    crate::ui::pane_number(workspace, pane.pane),
                     if screen.scrollback() > 0 {
                         format!("[SCROLL +{}] ", screen.scrollback())
                     } else {

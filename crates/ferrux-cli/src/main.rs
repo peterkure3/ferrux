@@ -104,12 +104,21 @@ async fn run(cli: Cli) -> Result<()> {
         let mut connection = deadline(timeout, daemon::connect(cli.no_start)).await?;
         return match command {
             Commands::Attach { id } => {
+                // First, so the replayed screen is laid out for this window.
+                let size = crossterm::terminal::size()?;
+                let _ = deadline(timeout, async {
+                    Ok(ferrux_tui::daemon_client::resize_pane(id, size.0, size.1).await?)
+                })
+                .await;
                 let response =
                     deadline(timeout, connection.request(&Request::AttachPane { id })).await?;
                 match response {
-                    Response::Ok => attach_passthrough(connection.pipe)
-                        .await
-                        .map_err(Into::into),
+                    Response::Ok => {
+                        let resizing = tokio::spawn(follow_window_size(id, size));
+                        let result = attach_passthrough(connection.pipe).await;
+                        resizing.abort();
+                        result.map_err(Into::into)
+                    }
                     other => Err(AppError::response(other)),
                 }
             }
@@ -222,6 +231,7 @@ async fn control(command: Commands, as_json: bool, no_start: bool) -> Result<()>
                 as_json,
             )
         }
+        Commands::Config { command } => config(command, as_json),
         Commands::Trust => trust(as_json),
         Commands::Daemon {
             command: args::Daemon::Stop { yes },
@@ -232,6 +242,46 @@ async fn control(command: Commands, as_json: bool, no_start: bool) -> Result<()>
         Commands::Daemon { .. } | Commands::Doctor => diagnostics::run(as_json).await,
         _ => unreachable!("commands normalized before control dispatch"),
     }
+}
+
+fn config(command: Option<args::Config>, as_json: bool) -> Result<()> {
+    let config = match command.unwrap_or(args::Config::Show) {
+        args::Config::Show => ferrux_config::Config::load()?,
+        args::Config::Set { key, value } => {
+            if key == "shell" && ferrux_config::find_program(&value).is_none() {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "shell not found: {value}; give a program without arguments. Found here: {}",
+                        ferrux_config::installed_shells().join(", ")
+                    ),
+                ));
+            }
+            ferrux_config::update(&key, Some(&value))?
+        }
+        args::Config::Unset { key } => ferrux_config::update(&key, None)?,
+    };
+    let path = ferrux_config::config_path()?;
+    let shells = ferrux_config::installed_shells();
+    let settings = serde_json::to_value(&config).map_err(io::Error::from)?;
+    let mut text = String::new();
+    for key in ferrux_config::KEYS {
+        let value = &settings[key];
+        let value = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+        text.push_str(&format!("{key:<18}{value}\n"));
+    }
+    text.push_str(&format!(
+        "\nFile: {}\nShells found: {}\nChange one: ferrux config set KEY VALUE\nOpen workspaces pick up changes when reopened; memory_limit_mb needs a daemon restart.",
+        path.display(),
+        shells.join(", ")
+    ));
+    output::success(
+        json!({"settings": settings, "path": path, "installed_shells": shells}),
+        &text,
+        as_json,
+    )
 }
 
 fn trust(as_json: bool) -> Result<()> {
@@ -256,6 +306,19 @@ fn trust(as_json: bool) -> Result<()> {
         ),
         as_json,
     )
+}
+
+/// Raw attach forwards stdin as bytes, so resize events never reach it.
+async fn follow_window_size(id: u64, mut size: (u16, u16)) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if let Ok(current) = crossterm::terminal::size() {
+            if current != size {
+                size = current;
+                let _ = ferrux_tui::daemon_client::resize_pane(id, size.0, size.1).await;
+            }
+        }
+    }
 }
 
 async fn attach_passthrough(client: NamedPipeClient) -> io::Result<()> {

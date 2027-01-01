@@ -129,6 +129,15 @@ fn reopen(binary: &Path, sessions: &Path, output: &Path) -> io::Result<()> {
     if let Ok(text) = &text {
         fs::write(output.join("resumed.txt"), text)?;
     }
+    // Output from before the reopen must still be there to scroll to.
+    let text = text.and_then(|_| {
+        for _ in 0..30 {
+            writer.write_all(b"\x1b[<64;35;8M")?;
+        }
+        wait_for(&screen, "history after reopening", |text| {
+            text.contains("SCROLL +") && text.contains("FX_KEPT_5 ")
+        })
+    });
     writer.write_all(b"\x11")?;
     let start = Instant::now();
     while child.try_wait().map_err(io::Error::other)?.is_none() {
@@ -335,6 +344,23 @@ shell = "cmd.exe"
         wait_for(&screen, "typing returns to live", |text| {
             !text.contains("SCROLL +") && text.contains("FX_HISTORY_DONE")
         })?;
+        // Codex and similar agents scroll their transcript above a fixed prompt.
+        writer.write_all(br#"$e=[char]27; $h=[Console]::WindowHeight; [Console]::Write("$e[2J$e[$h;1HPROMPT$e[1;$($h-1)r$e[1;1H"); 1..90 | ForEach-Object { [Console]::Write("FX_AGENT_$_ `r`n") }; [Console]::Write("$e[r$e[$h;1HFX_"+"REGION_DONE"); [void][Console]::ReadKey($true)"#)?;
+        writer.write_all(b"\r")?;
+        wait_for(&screen, "agent style output", |text| {
+            text.contains("FX_REGION_DONE") && text.contains("FX_AGENT_90 ")
+        })?;
+        for _ in 0..25 {
+            writer.write_all(b"\x1b[<64;35;8M")?;
+        }
+        let agent = wait_for(&screen, "agent style scrollback", |text| {
+            text.contains("SCROLL +") && text.contains("FX_AGENT_5 ")
+        })?;
+        fs::write(output.join("agent-scrollback.txt"), agent)?;
+        writer.write_all(b"\r0..89 | ForEach-Object { 'FX_HISTORY_{0:D3}' -f $_ }; Write-Output ('FX_'+'HISTORY_DONE')\r")?;
+        wait_for(&screen, "live output after agent", |text| {
+            !text.contains("SCROLL +") && text.contains("FX_HISTORY_DONE")
+        })?;
         // Exercise the alternate-scroll protocol used by fullscreen TUIs.
         writer.write_all(br#"$e=[char]27; [Console]::Write("$e[?1049h$e[?1007h$e[2J$e[HALT_SCROLL_READY"); try { 1..3 | ForEach-Object { if ([Console]::ReadKey($true).Key -ne 'UpArrow') { throw 'expected UpArrow' } }; [Console]::Write('ALT_WHEEL_OK'); [void][Console]::ReadKey($true) } finally { [Console]::Write("$e[?1007l$e[?1049l") }"#)?;
         writer.write_all(b"\r")?;
@@ -383,6 +409,19 @@ shell = "cmd.exe"
                 text.contains("NORMAL") && text.contains("Ctrl Q")
             })?;
             fs::write(output.join(format!("{cols}x{rows}.txt")), text)?;
+            // Panes must fill their viewports exactly, not merely be redrawn.
+            let list = Command::new(binary.join("ferrux.exe"))
+                .args(["pane", "list", "--running", "--json", "--no-start"])
+                .output()?;
+            let list: serde_json::Value = serde_json::from_slice(&list.stdout)?;
+            let panes = list["data"]["panes"].as_array().expect("pane list");
+            let sidebar = if cols >= 100 { 28 } else { 25 };
+            let width: u64 = panes.iter().map(|p| p["cols"].as_u64().unwrap()).sum();
+            // Two panes side by side share one of their three borders.
+            assert_eq!(width, u64::from(cols - sidebar - 3), "{cols}x{rows}");
+            for pane in panes {
+                assert_eq!(pane["rows"], rows - 5, "{cols}x{rows}");
+            }
         }
         // One exited shell must not take the workspace down with it.
         writer.write_all(b"exit\r")?;
@@ -403,6 +442,11 @@ shell = "cmd.exe"
         std::thread::sleep(Duration::from_millis(700));
         wait_for(&screen, "resize with an exited pane", |text| {
             text.contains("NORMAL") && text.contains("SESSIONS (2)")
+        })?;
+        writer.write_all(b"\x0f")?;
+        writer.write_all(b"for /L %i in (1,1,60) do @echo FX_KEPT_%i .\r")?;
+        wait_for(&screen, "output before detaching", |text| {
+            text.contains("FX_KEPT_60 ")
         })?;
         writer.write_all(b"\x11")?; // Detach, never terminate daemon-owned shells.
         let start = Instant::now();

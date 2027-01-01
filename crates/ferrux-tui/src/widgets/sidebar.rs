@@ -9,7 +9,7 @@ use ratatui::{
 };
 pub fn capacity(area: Rect) -> usize {
     usize::from(if area.height >= 20 {
-        area.height.saturating_sub(17)
+        area.height.saturating_sub(18)
     } else if area.height >= 16 {
         area.height.saturating_sub(12)
     } else {
@@ -106,7 +106,13 @@ pub fn render(
         )),
     ];
     if state.sessions_expanded {
-        for pane in workspace.panes.iter().skip(state.sidebar_scroll).take(rows) {
+        for (index, pane) in workspace
+            .panes
+            .iter()
+            .enumerate()
+            .skip(state.sidebar_scroll)
+            .take(rows)
+        {
             let selected = Some(pane.id) == focused;
             let status = state.statuses.get(&pane.id);
             let indicator = match status.and_then(|s| s.running) {
@@ -136,9 +142,11 @@ pub fn render(
                     Span::styled(if selected { " > " } else { "   " }, style),
                     Span::styled(indicator, style.fg(color)),
                     Span::styled(
-                        format!(" {} {}{agent}", pane.id.0, shell_label(&pane.shell)),
+                        format!(" {} {}{agent}", index + 1, shell_label(&pane.shell)),
                         style,
                     ),
+                    // The ID that `ferrux view` and `ferrux kill-pane` take.
+                    Span::styled(format!(" #{}", pane.id.0), style.fg(theme.muted)),
                 ])
                 .style(style),
             );
@@ -216,6 +224,21 @@ pub fn render(
             .filter(|p| state.statuses.get(&p.id).is_some_and(|s| s.agent.is_some()))
             .count();
         lines.push(Line::from(format!(" {agents} agents detected")));
+        let background = state
+            .statuses
+            .iter()
+            .filter(|(id, status)| {
+                status.running == Some(true) && !workspace.panes.iter().any(|p| p.id == **id)
+            })
+            .count();
+        lines.push(Line::from(Span::styled(
+            format!(" {background} running elsewhere"),
+            Style::default().fg(if background > 0 {
+                theme.warning
+            } else {
+                theme.muted
+            }),
+        )));
         lines.push(Line::from(Span::styled(
             " Approvals unavailable",
             Style::default().fg(theme.muted),
